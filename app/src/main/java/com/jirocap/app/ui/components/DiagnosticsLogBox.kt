@@ -152,8 +152,8 @@ fun DiagnosticsLogBox(
                         Text(
                             text = JiroStrings.pick(
                                 lang,
-                                "Log မရှိသေးပါ — အလုပ်စတင်တာနဲ့ ဒီနေရာမှာ အသေးစိတ် တိုက်ရိုက်ပေါ်လာပါမယ်။",
-                                "No log entries yet — live pipeline, API rotation, and render status will appear here."
+                                "Log မရှိသေးပါ: အလုပ်စတင်တာနဲ့ ဒီနေရာမှာ အသေးစိတ် တိုက်ရိုက်ပေါ်လာပါမယ်။",
+                                "No log entries yet: live pipeline, API rotation, and render status will appear here."
                             ),
                             color = Color(0xFF94A3B8),
                             fontSize = 11.5.sp,

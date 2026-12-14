@@ -16,6 +16,7 @@ import com.jirocap.app.engine.ai.LlmPromptBuilder
 import com.jirocap.app.engine.ai.LlmTranslationEngine
 import com.jirocap.app.engine.ai.OcrScriptLanguage
 import com.jirocap.app.engine.ai.OriginalRecapEngine
+import com.jirocap.app.engine.ai.StoryMemoryBridge
 import com.jirocap.app.engine.ai.TranscriptionEngine
 import com.jirocap.app.engine.ai.VideoOcrEngine
 import com.jirocap.app.engine.audio.AudioExtractor
