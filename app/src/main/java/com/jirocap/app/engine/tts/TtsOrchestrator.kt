@@ -36,12 +36,14 @@ object TtsOrchestrator {
         workflowMode: WorkflowMode = WorkflowMode.RECAP_TRANSLATE,
         hasMultipleVoices: Boolean = false
     ): SynthesisFlowMode {
-        if (engine != TtsEngineType.EDGE_TTS || requested != SynthesisFlowMode.FLOW) {
+        if (requested != SynthesisFlowMode.FLOW) {
             return SynthesisFlowMode.CLASSIC
         }
         if (workflowMode == WorkflowMode.DUBBING && hasMultipleVoices) {
             return SynthesisFlowMode.CLASSIC
         }
+        // Flow (continuous paragraph synthesis) now supported across ALL 4 engines:
+        // Edge TTS uses exact WordBoundary slicing; Nara, VoxCPM2, and Gemini use weighted pause-snapped slicing.
         return SynthesisFlowMode.FLOW
     }
 
@@ -142,19 +144,36 @@ object TtsOrchestrator {
             hasMultipleVoices = hasMultipleVoices
         )
 
-        // Flow Mode (EdgeTTS continuous group synthesis with WordBoundary slicing + silence trim)
+        // Flow Mode (Continuous paragraph synthesis across ALL 4 engines!)
         if (flowMode == SynthesisFlowMode.FLOW) {
             return try {
-                synthesizeEdgeFlowGroups(ttsDir, segments, activeSegments, renderConfig, onSegmentReady, onProgress)
+                if (engine == TtsEngineType.EDGE_TTS) {
+                    synthesizeEdgeFlowGroups(ttsDir, segments, activeSegments, renderConfig, onSegmentReady, onProgress)
+                } else {
+                    synthesizeUniversalFlowGroups(
+                        context = context,
+                        ttsDir = ttsDir,
+                        engine = engine,
+                        allSegments = segments,
+                        activeSegments = activeSegments,
+                        config = renderConfig,
+                        settings = settings,
+                        voiceProfiles = voiceProfiles,
+                        onSegmentReady = onSegmentReady,
+                        onProgress = onProgress
+                    )
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Throwable) {
-                if (isEdgeBlocked403(err) && settings.geminiKeyList().isNotEmpty()) {
-                    DiagnosticsLogger.warn("TTS", "Edge TTS 403 in Flow mode -> falling back to Gemini TTS Classic")
-                    synthesizeClassic(
+                if (engine == TtsEngineType.EDGE_TTS && isEdgeBlocked403(err) && settings.geminiKeyList().isNotEmpty()) {
+                    DiagnosticsLogger.warn("TTS", "Edge TTS 403 in Flow mode -> falling back to Gemini TTS Flow")
+                    synthesizeUniversalFlowGroups(
                         context = context,
                         ttsDir = ttsDir,
+                        engine = TtsEngineType.GEMINI_TTS,
                         allSegments = segments,
+                        activeSegments = activeSegments,
                         config = renderConfig.copy(ttsEngineId = TtsEngineType.GEMINI_TTS.id),
                         settings = settings,
                         voiceProfiles = voiceProfiles,
@@ -248,6 +267,188 @@ object TtsOrchestrator {
         }
         onProgress("Flow TTS Complete", 100)
         return allSegments.map { updatedById[it.id] ?: it }
+    }
+
+    /**
+     * Universal Flow Mode for Nara Offline, VoxCPM2 Voice Clone, and Gemini TTS:
+     * Synthesizes 3–5 consecutive lines (~260 chars max) as ONE continuous paragraph for smooth
+     * storyteller cadence, then slices cleanly at natural sentence pauses via character-weighted
+     * silence-valley detection (with 4x parallel GPU acceleration for VoxCPM2 Modal).
+     */
+    private suspend fun synthesizeUniversalFlowGroups(
+        context: Context,
+        ttsDir: File,
+        engine: TtsEngineType,
+        allSegments: List<SegmentEntity>,
+        activeSegments: List<SegmentEntity>,
+        config: RenderConfigEntity,
+        settings: AppSettings,
+        voiceProfiles: List<VoiceProfileEntity>,
+        onSegmentReady: suspend (SegmentEntity) -> Unit,
+        onProgress: (String, Int) -> Unit
+    ): List<SegmentEntity> = coroutineScope {
+        val groups = buildFlowParagraphGroups(activeSegments, config.ttsVoiceId, maxLines = 4, maxChars = 250)
+        val totalLines = activeSegments.size
+        val doneLines = AtomicInteger(0)
+        val updatedById = java.util.concurrent.ConcurrentHashMap<String, SegmentEntity>()
+        allSegments.forEach { updatedById[it.id] = it }
+
+        val naraClient = if (engine == TtsEngineType.NARA_OFFLINE) NaraTtsClient(context) else null
+        val isVoxModalParallel = engine == TtsEngineType.VOXCPM2 &&
+            VoxCpmClient.normalizeServerUrl(settings.voxCpmEndpointUrl).orEmpty().contains(".modal.run", ignoreCase = true)
+        val sem = Semaphore(if (isVoxModalParallel) 4 else 1)
+        val voxQuality = when {
+            settings.voxCpmTimesteps <= 10 -> VoxCpmQuality.PREVIEW
+            settings.voxCpmTimesteps >= 18 -> VoxCpmQuality.MAX
+            else -> VoxCpmQuality.FINAL
+        }
+
+        onProgress("Flow TTS (${engine.label} · ${groups.size} paragraphs)...", 2)
+
+        val jobs = groups.mapIndexed { gIdx, group ->
+            async {
+                sem.withPermit {
+                    TaskPauseController.awaitIfPaused()
+                    val voice = group.first().assignedVoiceId.ifBlank { config.ttsVoiceId }
+                    val expectedFiles = group.map { seg ->
+                        val hash = buildSegmentCacheKey(
+                            engine = engine,
+                            voice = voice,
+                            ratePercent = config.ttsRatePercent,
+                            pitchHz = config.ttsPitchHz,
+                            flowMode = SynthesisFlowMode.FLOW,
+                            text = seg.burmeseText
+                        )
+                        File(ttsDir, "flow_${engine.id}_${seg.orderIndex}_$hash.wav")
+                    }
+
+                    val allCachedOnDisk = expectedFiles.all { it.exists() && it.length() > 1000L }
+                    if (allCachedOnDisk) {
+                        group.forEachIndexed { i, seg ->
+                            val f = expectedFiles[i]
+                            val dur = AudioPcmDsp.readWavDurationMs(f)
+                            val ready = seg.copy(
+                                ttsAudioPath = f.absolutePath,
+                                ttsDurationMs = dur,
+                                status = SegmentStatus.TTS_READY.name
+                            )
+                            updatedById[seg.id] = ready
+                            onSegmentReady(ready)
+                        }
+                        val done = doneLines.addAndGet(group.size)
+                        onProgress("Flow TTS cached ($done/$totalLines)...", (done * 100) / totalLines.coerceAtLeast(1))
+                        return@withPermit
+                    }
+
+                    val joinedText = group.joinToString(" ") { line ->
+                        val t = line.burmeseText.trim()
+                        if (t.endsWith("။") || t.endsWith(".") || t.endsWith("?") || t.endsWith("!")) t else "$t။"
+                    }
+                    val groupWav = File(ttsDir, "uflow_${engine.id}_g$gIdx.wav")
+
+                    when (engine) {
+                        TtsEngineType.NARA_OFFLINE -> {
+                            val client = naraClient ?: NaraTtsClient(context)
+                            val speed = (1.0f + (config.ttsRatePercent / 100f)).coerceIn(0.75f, 1.35f)
+                            val resolvedKey = if (voice.isBlank() || voice == "nara_mini") "shoon" else voice
+                            client.synthesizeToWav(
+                                text = joinedText,
+                                voiceKey = resolvedKey,
+                                speed = speed,
+                                outWavFile = groupWav
+                            )
+                        }
+                        TtsEngineType.GEMINI_TTS -> {
+                            val geminiVoice = if (voice.contains("Neural", ignoreCase = true) || voice.isBlank()) {
+                                fallbackGeminiVoiceFor(voice, group.first().speakerGender)
+                            } else voice
+                            GeminiTtsClient.synthesizeToWav(
+                                text = joinedText,
+                                voiceName = geminiVoice,
+                                settings = settings,
+                                outputWav = groupWav
+                            )
+                        }
+                        TtsEngineType.VOXCPM2 -> {
+                            val profile = voiceProfiles.firstOrNull { it.voiceCode == voice || it.id == voice }
+                                ?: voiceProfiles.firstOrNull { it.engineId == TtsEngineType.VOXCPM2.id }
+                            val refFile = profile?.referenceAudioPath?.let(::File)?.takeIf { it.exists() }
+                                ?: throw IllegalStateException("VoxCPM2 အတွက် Reference အသံဖိုင် ရွေးထည့်ပေးပါ။")
+                            VoxCpmClient.synthesizeClone(
+                                serverUrl = settings.voxCpmEndpointUrl,
+                                text = joinedText,
+                                referenceAudioFile = refFile,
+                                styleInstruction = profile.referenceTranscript.orEmpty(),
+                                gender = profile.gender.ifBlank { "female" },
+                                quality = voxQuality,
+                                outFile = groupWav
+                            )
+                        }
+                        TtsEngineType.EDGE_TTS -> error("Edge TTS uses WordBoundary Flow path")
+                    }
+
+                    val pcm = AudioPcmDsp.readWavMono(groupWav)
+                    val spans = com.jirocap.app.engine.audio.OwnVoiceSmartSplitter.findWeightedSplitSpansMs(
+                        samples = pcm.samples,
+                        sampleRate = pcm.sampleRate,
+                        lineWeights = group.map { it.burmeseText.trim().length.coerceAtLeast(1) }
+                    )
+
+                    group.forEachIndexed { idx, seg ->
+                        val (startMs, endMs) = spans[idx]
+                        val sIdx = ((startMs * pcm.sampleRate) / 1000L).toInt().coerceIn(0, pcm.samples.size)
+                        val eIdx = ((endMs * pcm.sampleRate) / 1000L).toInt().coerceIn(sIdx, pcm.samples.size)
+                        val rawSlice = pcm.samples.copyOfRange(sIdx, eIdx)
+                        val trimmed = AudioPcmDsp.trimLongSilences(rawSlice, pcm.sampleRate, minSilenceMs = 900, keepSilenceMs = 220)
+                        val outWav = expectedFiles[idx]
+                        AudioPcmDsp.writeWavMono(trimmed, pcm.sampleRate, outWav)
+                        val durMs = (trimmed.size * 1000L) / pcm.sampleRate.coerceAtLeast(1)
+                        val readySeg = seg.copy(
+                            ttsAudioPath = outWav.absolutePath,
+                            ttsDurationMs = durMs,
+                            status = SegmentStatus.TTS_READY.name
+                        )
+                        updatedById[seg.id] = readySeg
+                        onSegmentReady(readySeg)
+                    }
+                    runCatching { groupWav.delete() }
+                    val done = doneLines.addAndGet(group.size)
+                    onProgress("Flow TTS (${engine.label} · $done/$totalLines)...", (done * 100) / totalLines.coerceAtLeast(1))
+                }
+            }
+        }
+
+        jobs.awaitAll()
+        onProgress("Flow TTS Complete ($totalLines/$totalLines)", 100)
+        allSegments.map { updatedById[it.id] ?: it }
+    }
+
+    internal fun buildFlowParagraphGroups(
+        segments: List<SegmentEntity>,
+        defaultVoice: String,
+        maxLines: Int = 4,
+        maxChars: Int = 250
+    ): List<List<SegmentEntity>> {
+        val result = mutableListOf<List<SegmentEntity>>()
+        var cur = mutableListOf<SegmentEntity>()
+        var curVoice = ""
+        var curChars = 0
+        for (seg in segments) {
+            val v = seg.assignedVoiceId.ifBlank { defaultVoice }
+            val len = seg.burmeseText.trim().length
+            val voiceChanged = cur.isNotEmpty() && v != curVoice
+            val wouldOverflow = cur.isNotEmpty() && (cur.size >= maxLines || curChars + len > maxChars)
+            if (voiceChanged || wouldOverflow) {
+                result += cur
+                cur = mutableListOf()
+                curChars = 0
+            }
+            cur += seg
+            curVoice = v
+            curChars += len
+        }
+        if (cur.isNotEmpty()) result += cur
+        return result
     }
 
     private suspend fun synthesizeClassic(

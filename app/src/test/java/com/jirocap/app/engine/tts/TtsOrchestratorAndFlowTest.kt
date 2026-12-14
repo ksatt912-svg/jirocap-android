@@ -11,10 +11,22 @@ import org.junit.Test
 class TtsOrchestratorAndFlowTest {
 
     @Test
-    fun flowModeOnlyAllowedOnEdgeTtsAndForcesClassicOtherwiseAndOnMultiVoiceDubbing() {
+    fun flowModeEnabledAcrossAllFourEnginesAndForcesClassicOnMultiVoiceDubbing() {
         assertEquals(
             SynthesisFlowMode.FLOW,
             TtsOrchestrator.resolveEffectiveFlowMode(TtsEngineType.EDGE_TTS, SynthesisFlowMode.FLOW)
+        )
+        assertEquals(
+            SynthesisFlowMode.FLOW,
+            TtsOrchestrator.resolveEffectiveFlowMode(TtsEngineType.NARA_OFFLINE, SynthesisFlowMode.FLOW)
+        )
+        assertEquals(
+            SynthesisFlowMode.FLOW,
+            TtsOrchestrator.resolveEffectiveFlowMode(TtsEngineType.GEMINI_TTS, SynthesisFlowMode.FLOW)
+        )
+        assertEquals(
+            SynthesisFlowMode.FLOW,
+            TtsOrchestrator.resolveEffectiveFlowMode(TtsEngineType.VOXCPM2, SynthesisFlowMode.FLOW)
         )
         assertEquals(
             SynthesisFlowMode.CLASSIC,
@@ -27,15 +39,7 @@ class TtsOrchestratorAndFlowTest {
         )
         assertEquals(
             SynthesisFlowMode.CLASSIC,
-            TtsOrchestrator.resolveEffectiveFlowMode(TtsEngineType.NARA_OFFLINE, SynthesisFlowMode.FLOW)
-        )
-        assertEquals(
-            SynthesisFlowMode.CLASSIC,
-            TtsOrchestrator.resolveEffectiveFlowMode(TtsEngineType.GEMINI_TTS, SynthesisFlowMode.FLOW)
-        )
-        assertEquals(
-            SynthesisFlowMode.CLASSIC,
-            TtsOrchestrator.resolveEffectiveFlowMode(TtsEngineType.VOXCPM2, SynthesisFlowMode.FLOW)
+            TtsOrchestrator.resolveEffectiveFlowMode(TtsEngineType.VOXCPM2, SynthesisFlowMode.CLASSIC)
         )
     }
 

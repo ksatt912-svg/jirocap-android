@@ -19,6 +19,7 @@ import com.jirocap.app.engine.ai.GeminiModelCatalog
 import com.jirocap.app.engine.ai.HttpClientProvider
 import com.jirocap.app.engine.ai.KeyTestSummary
 import com.jirocap.app.engine.ai.OcrScriptLanguage
+import com.jirocap.app.engine.ai.StoryMemoryBridge
 import com.jirocap.app.engine.tts.NaraTtsClient
 import com.jirocap.app.engine.tts.VoicePreviewManager
 import com.jirocap.app.engine.tts.VoicePreviewUiState
@@ -98,6 +99,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isPipelinePaused = MutableStateFlow(false)
     val isPipelinePaused: StateFlow<Boolean> = _isPipelinePaused.asStateFlow()
 
+    // null = Full Video, 0 = Part 1 (0-10m), 1 = Part 2 (10-20m), etc.
+    private val _selectedPartIndex = MutableStateFlow<Int?>(null)
+    val selectedPartIndex: StateFlow<Int?> = _selectedPartIndex.asStateFlow()
+
+    private val _navigateToStudioStep = MutableStateFlow<Int?>(null)
+    val navigateToStudioStep: StateFlow<Int?> = _navigateToStudioStep.asStateFlow()
+
+    fun selectPartIndex(partIndex: Int?) {
+        _selectedPartIndex.value = partIndex
+    }
+
+    fun consumeStudioStepNavigation() {
+        _navigateToStudioStep.value = null
+    }
+
     private val voicePreviewManager = VoicePreviewManager(app, viewModelScope)
     val voicePreviewState: StateFlow<VoicePreviewUiState> = voicePreviewManager.state
 
@@ -122,6 +138,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openProject(projectId: String) {
         _selectedProjectId.value = projectId
+        _selectedPartIndex.value = null
         _activeTab.value = 1
     }
 
@@ -349,14 +366,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun runExtract(useOcr: Boolean, lang: OcrScriptLanguage = OcrScriptLanguage.CHINESE) {
         val pid = _selectedProjectId.value ?: return
+        val partIdx = _selectedPartIndex.value
         lastPipelineAction = { runExtract(useOcr, lang) }
-        launchPipelineTask { orchestrator.runExtractAudioOrOcr(pid, useOcr, lang) }
+        launchPipelineTask { orchestrator.runExtractAudioOrOcr(pid, useOcr, lang, partIndex = partIdx) }
     }
 
     fun runScript(forceReanalyze: Boolean = false) {
         val pid = _selectedProjectId.value ?: return
+        val partIdx = _selectedPartIndex.value
         lastPipelineAction = { runScript(forceReanalyze) }
-        launchPipelineTask { orchestrator.runScriptGeneration(pid, forceReanalyze) }
+        launchPipelineTask { orchestrator.runScriptGeneration(pid, forceReanalyze, partIndex = partIdx) }
     }
 
     fun runVoice() {
@@ -367,8 +386,91 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun runRender() {
         val pid = _selectedProjectId.value ?: return
+        val partIdx = _selectedPartIndex.value
         lastPipelineAction = { runRender() }
-        launchPipelineTask { orchestrator.runRenderAndExport(pid, saveToGallery = true) }
+        launchPipelineTask { orchestrator.runRenderAndExport(pid, saveToGallery = true, partIndex = partIdx) }
+    }
+
+    fun runAutoAll() {
+        val pid = _selectedProjectId.value ?: return
+        val partIdx = _selectedPartIndex.value
+        lastPipelineAction = { runAutoAll() }
+        launchPipelineTask { orchestrator.runAutoFullPipeline(pid, partIndex = partIdx) }
+    }
+
+    fun runReviewScriptFirst() {
+        val pid = _selectedProjectId.value ?: return
+        val partIdx = _selectedPartIndex.value
+        lastPipelineAction = { runReviewScriptFirst() }
+        launchPipelineTask {
+            val ok = orchestrator.runScriptForReview(pid, partIndex = partIdx)
+            if (ok) {
+                _navigateToStudioStep.value = 2 // Open Step 3 (Script Review) automatically
+            }
+        }
+    }
+
+    fun runVoiceAndRender() {
+        val pid = _selectedProjectId.value ?: return
+        val partIdx = _selectedPartIndex.value
+        lastPipelineAction = { runVoiceAndRender() }
+        launchPipelineTask { orchestrator.runVoiceAndRender(pid, partIndex = partIdx) }
+    }
+
+    fun linkPreviousProjectMemory(sourceProjectId: String) {
+        val targetId = _selectedProjectId.value ?: return
+        if (targetId == sourceProjectId) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val src = db.projectDao().getById(sourceProjectId) ?: return@launch
+            val srcSegments = db.segmentDao().getByProject(sourceProjectId)
+            val target = db.projectDao().getById(targetId) ?: return@launch
+            val snapshot = StoryMemoryBridge.extractFromProject(src, srcSegments)
+            if (snapshot.isEmpty) {
+                _statusBanner.value = "Selected project has no Story Memory yet"
+                return@launch
+            }
+            db.projectDao().update(StoryMemoryBridge.applyToProject(target, snapshot).copy(updatedAtMs = System.currentTimeMillis()))
+            DiagnosticsLogger.success("Memory", "Imported Story Memory from ${src.title} (cast=${snapshot.cast.size}, ledger=${snapshot.ledger.size})")
+            _statusBanner.value = "Memory linked from ${src.title} (${snapshot.cast.size} cast)"
+        }
+    }
+
+    fun importStoryMemoryUri(uri: Uri) {
+        val targetId = _selectedProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val raw = app.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            val snapshot = StoryMemoryBridge.decodeSnapshotJson(raw)
+            if (snapshot == null) {
+                _statusBanner.value = "Invalid JiroCap Story Memory (.json) file"
+                return@launch
+            }
+            val target = db.projectDao().getById(targetId) ?: return@launch
+            db.projectDao().update(StoryMemoryBridge.applyToProject(target, snapshot).copy(updatedAtMs = System.currentTimeMillis()))
+            DiagnosticsLogger.success("Memory", "Imported Story Memory JSON (${snapshot.sourceTitle}, cast=${snapshot.cast.size})")
+            _statusBanner.value = "Imported Story Memory (${snapshot.cast.size} cast)"
+        }
+    }
+
+    fun exportStoryMemoryJson(onJsonReady: (String) -> Unit) {
+        val pid = _selectedProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val proj = db.projectDao().getById(pid) ?: return@launch
+            val segs = db.segmentDao().getByProject(pid)
+            val label = StoryMemoryBridge.formatPartLabel(proj.sourceDurationMs, _selectedPartIndex.value)
+            val snapshot = StoryMemoryBridge.extractFromProject(proj, segs, label)
+            if (snapshot.isEmpty) {
+                _statusBanner.value = "Generate script first before exporting Story Memory"
+                return@launch
+            }
+            val json = StoryMemoryBridge.encodeSnapshotJson(snapshot)
+            val outFile = File(app.filesDir, "projects/$pid/story_memory_${label.replace(Regex("[^a-zA-Z0-9_-]"), "_")}.json")
+            outFile.parentFile?.mkdirs()
+            outFile.writeText(json)
+            withContext(Dispatchers.Main) {
+                onJsonReady(json)
+                _statusBanner.value = "Story Memory saved & copied (${snapshot.cast.size} cast, ${snapshot.ledger.size} ledger)"
+            }
+        }
     }
 
     private fun launchPipelineTask(block: suspend () -> Unit) {

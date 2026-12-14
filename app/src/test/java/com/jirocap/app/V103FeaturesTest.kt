@@ -98,4 +98,65 @@ class V103FeaturesTest {
         assertTrue(obsidian!!.outerClearEnabled)
         assertTrue(obsidian.darkTint >= 0.30f)
     }
+
+    @Test
+    fun geminiModelPoolExcludesDeprecated404ModelsAndIncludesAllActiveFreeModels() {
+        val pool = GeminiModelCatalog.resolveActiveTextModelPool(
+            primaryModel = "gemini-2.5-flash-lite", // deprecated 404
+            fallbackModel = "gemini-2.0-flash",     // deprecated 404
+            useFullPool = true,
+            hasMediaParts = true
+        )
+        assertTrue(pool.size >= 12)
+        assertFalse(pool.contains("gemini-2.5-flash-lite"))
+        assertFalse(pool.contains("gemini-2.5-flash"))
+        assertFalse(pool.contains("gemini-2.0-flash"))
+        assertEquals("gemini-3.5-flash-lite", pool.first())
+        // Multimodal calls place Gemini ahead of Gemma
+        val lastGeminiIdx = pool.indexOfLast { it.startsWith("gemini-") }
+        val firstGemmaIdx = pool.indexOfFirst { it.startsWith("gemma-") }
+        assertTrue(firstGemmaIdx > lastGeminiIdx)
+    }
+
+    @Test
+    fun storyMemoryBridgeSlicesTenMinutePartsAndPreservesContinuity() {
+        val dur = 25 * 60_000L // 25 minutes -> 3 parts
+        assertEquals(3, com.jirocap.app.engine.ai.StoryMemoryBridge.computePartCount(dur))
+        assertEquals(0L to 600_000L, com.jirocap.app.engine.ai.StoryMemoryBridge.computePartRangeMs(dur, 0))
+        assertEquals(600_000L to 1_200_000L, com.jirocap.app.engine.ai.StoryMemoryBridge.computePartRangeMs(dur, 1))
+        assertEquals(1_200_000L to 1_500_000L, com.jirocap.app.engine.ai.StoryMemoryBridge.computePartRangeMs(dur, 2))
+
+        val snap = com.jirocap.app.engine.ai.StoryMemorySnapshot(
+            sourceTitle = "Movie_Part1",
+            partLabel = "Part 1 (0-10m)",
+            cast = listOf(com.jirocap.app.data.local.CastCharacter(castId = "P001", name = "Lin Hao", nameMy = "လင်ဟော", gender = "male")),
+            ledger = listOf(com.jirocap.app.data.local.ContinuityState(recap = "Hero entered academy", endState = "Standing at gate")),
+            tailText = "သူက ဂိတ်ပေါက်ရှေ့မှာ ရပ်နေတယ်။"
+        )
+        val encoded = com.jirocap.app.engine.ai.StoryMemoryBridge.encodeSnapshotJson(snap)
+        val decoded = com.jirocap.app.engine.ai.StoryMemoryBridge.decodeSnapshotJson(encoded)
+        assertNotNull(decoded)
+        assertEquals("လင်ဟော", decoded!!.cast.first().nameMy)
+        assertEquals("သူက ဂိတ်ပေါက်ရှေ့မှာ ရပ်နေတယ်။", decoded.tailText)
+    }
+
+    @Test
+    fun weightedFlowSplitterSnapsCutsToSilenceValleys() {
+        val sr = 16_000
+        // 3 seconds audio: loud speech [0..1.4s], silence [1.4..1.7s], loud speech [1.7..3.0s]
+        val samples = ShortArray(sr * 3) { i ->
+            val tMs = (i * 1000L) / sr
+            if (tMs in 1400L..1700L) 0 else 8000
+        }
+        val spans = com.jirocap.app.engine.audio.OwnVoiceSmartSplitter.findWeightedSplitSpansMs(
+            samples = samples,
+            sampleRate = sr,
+            lineWeights = listOf(50, 50)
+        )
+        assertEquals(2, spans.size)
+        assertEquals(0L, spans[0].first)
+        assertTrue("Expected cut in silence valley 1400..1700ms, got ${spans[0].second}", spans[0].second in 1380L..1720L)
+        assertEquals(spans[0].second, spans[1].first)
+        assertEquals(3000L, spans[1].second)
+    }
 }

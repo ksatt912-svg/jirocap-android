@@ -19,6 +19,7 @@ data class AppSettings(
     val geminiKeysRaw: String = "",
     val geminiTextModel: String = DEFAULT_GEMINI_TEXT_MODEL,
     val geminiFallbackModel: String = DEFAULT_GEMINI_FALLBACK_MODEL,
+    val useAllGeminiModelsPool: Boolean = true,
     val geminiTtsModel: String = DEFAULT_GEMINI_TTS_MODEL,
     val deepSeekApiKey: String = "",
     val openRouterApiKey: String = "",
@@ -53,6 +54,7 @@ class SettingsStore(private val context: Context) {
         val GEMINI_KEYS = stringPreferencesKey("gemini_keys_raw")
         val GEMINI_TEXT_MODEL = stringPreferencesKey("gemini_text_model")
         val GEMINI_FALLBACK_MODEL = stringPreferencesKey("gemini_fallback_model")
+        val USE_ALL_GEMINI_POOL = booleanPreferencesKey("use_all_gemini_models_pool")
         val GEMINI_TTS_MODEL = stringPreferencesKey("gemini_tts_model")
         val DEEPSEEK_KEY = stringPreferencesKey("deepseek_api_key")
         val OPENROUTER_KEY = stringPreferencesKey("openrouter_api_key")
@@ -69,16 +71,20 @@ class SettingsStore(private val context: Context) {
     }
 
     val settingsFlow: Flow<AppSettings> = context.jiroDataStore.data.map { p ->
-        val rawFallback = p[Keys.GEMINI_FALLBACK_MODEL]
-        val migratedFallback = when {
-            rawFallback.isNullOrBlank() || rawFallback == "gemini-2.0-flash" -> AppSettings.DEFAULT_GEMINI_FALLBACK_MODEL
-            else -> rawFallback
-        }
+        val deprecated = com.jirocap.app.engine.ai.GeminiModelCatalog.deprecated404Models
+        val rawText = p[Keys.GEMINI_TEXT_MODEL]?.trim()
+        val migratedText = if (rawText.isNullOrBlank() || rawText.lowercase() in deprecated) {
+            AppSettings.DEFAULT_GEMINI_TEXT_MODEL
+        } else rawText
+        val rawFallback = p[Keys.GEMINI_FALLBACK_MODEL]?.trim()
+        val migratedFallback = if (rawFallback.isNullOrBlank() || rawFallback.lowercase() in deprecated) {
+            AppSettings.DEFAULT_GEMINI_FALLBACK_MODEL
+        } else rawFallback
         AppSettings(
             geminiKeysRaw = p[Keys.GEMINI_KEYS].orEmpty(),
-            geminiTextModel = p[Keys.GEMINI_TEXT_MODEL]?.takeIf { it.isNotBlank() && it != "gemini-2.0-flash" }
-                ?: AppSettings.DEFAULT_GEMINI_TEXT_MODEL,
+            geminiTextModel = migratedText,
             geminiFallbackModel = migratedFallback,
+            useAllGeminiModelsPool = p[Keys.USE_ALL_GEMINI_POOL] ?: true,
             geminiTtsModel = p[Keys.GEMINI_TTS_MODEL]?.takeIf { it.isNotBlank() }
                 ?: AppSettings.DEFAULT_GEMINI_TTS_MODEL,
             deepSeekApiKey = p[Keys.DEEPSEEK_KEY].orEmpty(),
@@ -104,6 +110,7 @@ class SettingsStore(private val context: Context) {
             p[Keys.GEMINI_KEYS] = next.geminiKeysRaw
             p[Keys.GEMINI_TEXT_MODEL] = next.geminiTextModel.trim().ifBlank { AppSettings.DEFAULT_GEMINI_TEXT_MODEL }
             p[Keys.GEMINI_FALLBACK_MODEL] = next.geminiFallbackModel.trim().ifBlank { AppSettings.DEFAULT_GEMINI_FALLBACK_MODEL }
+            p[Keys.USE_ALL_GEMINI_POOL] = next.useAllGeminiModelsPool
             p[Keys.GEMINI_TTS_MODEL] = next.geminiTtsModel.trim().ifBlank { AppSettings.DEFAULT_GEMINI_TTS_MODEL }
             p[Keys.DEEPSEEK_KEY] = next.deepSeekApiKey
             p[Keys.OPENROUTER_KEY] = next.openRouterApiKey

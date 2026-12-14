@@ -91,6 +91,74 @@ object OwnVoiceSmartSplitter {
         return spans
     }
 
+    /**
+     * Character-weighted pause-snapped splitter for Universal Flow TTS (Nara, VoxCPM2, Gemini).
+     * Anchors each sentence boundary by proportional Burmese text length and snaps to the quietest
+     * acoustic energy valley within a local window so cuts land cleanly on natural breath pauses.
+     */
+    fun findWeightedSplitSpansMs(
+        samples: ShortArray,
+        sampleRate: Int,
+        lineWeights: List<Int>
+    ): List<Pair<Long, Long>> {
+        val count = lineWeights.size
+        if (count <= 0 || samples.isEmpty() || sampleRate <= 0) return emptyList()
+        val totalMs = ((samples.size * 1000L) / sampleRate).coerceAtLeast(1L)
+        if (count == 1) return listOf(0L to totalMs)
+
+        val frameLen = (sampleRate / 50).coerceAtLeast(1) // 20ms frames
+        val totalFrames = (samples.size + frameLen - 1) / frameLen
+        val frameEnergy = DoubleArray(totalFrames)
+        for (f in 0 until totalFrames) {
+            val s = f * frameLen
+            val e = min(samples.size, s + frameLen)
+            var sumSq = 0.0
+            for (i in s until e) {
+                val v = samples[i].toDouble()
+                sumSq += v * v
+            }
+            frameEnergy[f] = sumSq / (e - s).coerceAtLeast(1)
+        }
+
+        val safeWeights = lineWeights.map { it.coerceAtLeast(1).toDouble() }
+        val totalWeight = safeWeights.sum().coerceAtLeast(1.0)
+        val spans = mutableListOf<Pair<Long, Long>>()
+        var prevMs = 0L
+        var cumWeight = 0.0
+
+        for (i in 0 until count - 1) {
+            cumWeight += safeWeights[i]
+            val idealMs = ((totalMs * cumWeight) / totalWeight).toLong()
+            val segShareMs = ((totalMs * safeWeights[i]) / totalWeight).toLong().coerceAtLeast(250L)
+            val windowMs = (segShareMs * 0.28).toLong().coerceIn(140L, 1200L)
+            val remainingLines = count - 1 - i
+            val minStep = min(120L, (totalMs / count).coerceAtLeast(1L))
+            val minCutMs = (prevMs + minStep).coerceAtMost(totalMs - remainingLines * minStep)
+            val maxCutMs = (totalMs - remainingLines * minStep).coerceAtLeast(minCutMs)
+
+            val searchStartMs = (idealMs - windowMs).coerceIn(minCutMs, maxCutMs)
+            val searchEndMs = (idealMs + windowMs).coerceIn(searchStartMs, maxCutMs)
+            val fStart = (searchStartMs / 20L).toInt().coerceIn(0, (totalFrames - 1).coerceAtLeast(0))
+            val fEnd = (searchEndMs / 20L).toInt().coerceIn(fStart, (totalFrames - 1).coerceAtLeast(0))
+
+            var bestFrame = ((idealMs / 20L).toInt()).coerceIn(fStart, fEnd)
+            var bestScore = Double.MAX_VALUE
+            for (f in fStart..fEnd) {
+                val distPenalty = 1.0 + (abs(f * 20L - idealMs).toDouble() / windowMs.coerceAtLeast(1L)) * 0.35
+                val score = (frameEnergy[f] + 100.0) * distPenalty
+                if (score < bestScore) {
+                    bestScore = score
+                    bestFrame = f
+                }
+            }
+            val cutMs = (bestFrame * 20L).coerceIn(minCutMs, maxCutMs)
+            spans += prevMs to cutMs
+            prevMs = cutMs
+        }
+        spans += prevMs to totalMs
+        return spans
+    }
+
     fun splitWavFileIntoSegments(
         sourceWav: File,
         outDir: File,

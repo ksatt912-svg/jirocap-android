@@ -9,6 +9,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.concurrent.CopyOnWriteArrayList
 
 data class GeminiModelPreset(
     val id: String,
@@ -31,23 +32,36 @@ data class KeyTestSummary(
 )
 
 /**
- * Curated active Gemini models (Free-key verified defaults first) + live Google API model discovery
- * and API key health checker.
+ * Curated active Gemini models (Free-key verified defaults first), exhaustive multi-model
+ * auto-fallback pool (zero deprecated 404 models), live Google API discovery, and key tester.
  */
 object GeminiModelCatalog {
     private val gson = Gson()
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
+    /** Deprecated models that return HTTP 404 for new/free keys and must never clog fallback loops. */
+    val deprecated404Models: Set<String> = setOf(
+        "gemini-2.0-flash",
+        "gemini-2.0-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-4-argon"
+    )
+
     val curatedTextModels: List<GeminiModelPreset> = listOf(
         GeminiModelPreset("gemini-3.5-flash-lite", "3.5 Flash Lite (Free OK)"),
         GeminiModelPreset("gemini-flash-lite-latest", "Flash Lite Latest (Free OK)"),
+        GeminiModelPreset("gemini-3.1-flash-lite", "3.1 Flash Lite (Free OK)"),
+        GeminiModelPreset("gemini-3.1-flash-lite-preview", "3.1 Flash Lite Preview (Free OK)"),
         GeminiModelPreset("gemini-3-flash-preview", "3 Flash Preview (Free OK)"),
-        GeminiModelPreset("gemini-3.8-flash", "3.8 Flash"),
+        GeminiModelPreset("gemini-3.5-flash", "3.5 Flash"),
+        GeminiModelPreset("gemini-3.6-flash", "3.6 Flash"),
         GeminiModelPreset("gemini-3.7-flash", "3.7 Flash"),
+        GeminiModelPreset("gemini-3.8-flash", "3.8 Flash"),
         GeminiModelPreset("gemini-flash-latest", "Flash Latest"),
-        GeminiModelPreset("gemini-2.5-flash", "2.5 Flash"),
-        GeminiModelPreset("gemini-2.5-flash-lite", "2.5 Flash Lite"),
-        GeminiModelPreset("gemini-2.5-pro", "2.5 Pro")
+        GeminiModelPreset("gemini-4-hydrogen", "4 Hydrogen"),
+        GeminiModelPreset("gemma-4-31b-it", "Gemma 4 31B"),
+        GeminiModelPreset("gemma-4-26b-a4b-it", "Gemma 4 26B")
     )
 
     val curatedTtsModels: List<GeminiModelPreset> = listOf(
@@ -57,12 +71,24 @@ object GeminiModelCatalog {
         GeminiModelPreset("gemini-2.5-pro-preview-tts", "2.5 Pro TTS", isTts = true)
     )
 
+    /**
+     * Full priority-ordered Auto-Fallback Pool of all working free-tier-eligible text/multimodal models.
+     * Verified 200 OK models come first, followed by Flash & Hydrogen & Gemma models.
+     */
     val defaultTextFallbackChain: List<String> = listOf(
         "gemini-3.5-flash-lite",
         "gemini-flash-lite-latest",
+        "gemini-3.1-flash-lite",
+        "gemini-3.1-flash-lite-preview",
         "gemini-3-flash-preview",
+        "gemini-3.5-flash",
+        "gemini-3.6-flash",
+        "gemini-3.7-flash",
         "gemini-3.8-flash",
-        "gemini-2.5-flash-lite"
+        "gemini-flash-latest",
+        "gemini-4-hydrogen",
+        "gemma-4-31b-it",
+        "gemma-4-26b-a4b-it"
     )
 
     val defaultTtsFallbackChain: List<String> = listOf(
@@ -70,6 +96,32 @@ object GeminiModelCatalog {
         "gemini-3.8-flash-lite-tts",
         "gemini-2.5-flash-preview-tts"
     )
+
+    private val discoveredTextPool = CopyOnWriteArrayList<String>()
+
+    fun resolveActiveTextModelPool(
+        primaryModel: String,
+        fallbackModel: String,
+        useFullPool: Boolean,
+        hasMediaParts: Boolean
+    ): List<String> {
+        val base = buildList {
+            add(primaryModel.trim())
+            add(fallbackModel.trim())
+            if (useFullPool) {
+                addAll(defaultTextFallbackChain)
+                addAll(discoveredTextPool)
+            }
+        }
+            .filter { it.isNotBlank() && it.lowercase() !in deprecated404Models }
+            .distinct()
+            .ifEmpty { defaultTextFallbackChain }
+
+        if (!hasMediaParts) return base
+        // Keep multimodal-native Gemini models ahead of Gemma text models when sending audio/frames
+        val (geminiFirst, gemmaLast) = base.partition { !it.startsWith("gemma-", ignoreCase = true) }
+        return geminiFirst + gemmaLast
+    }
 
     suspend fun fetchAvailableModels(keys: List<String>): FetchedGeminiModels = withContext(Dispatchers.IO) {
         val cleanKeys = keys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
@@ -103,6 +155,7 @@ object GeminiModelCatalog {
                         if ("generateContent" !in methods) continue
 
                         val lower = name.lowercase()
+                        if (lower in deprecated404Models) continue
                         when {
                             lower.contains("-tts") -> ttsOut.add(name)
                             lower.contains("image") ||
@@ -111,12 +164,20 @@ object GeminiModelCatalog {
                                 lower.contains("computer-use") ||
                                 lower.contains("robotics") ||
                                 lower.contains("deep-research") ||
-                                lower.contains("antigravity") -> {
-                                // Skip non-text specialized models from the text chip list
+                                lower.contains("antigravity") ||
+                                lower.contains("transcribe") -> {
+                                // Skip specialized non-general models
                             }
                             lower.startsWith("gemini-") || lower.startsWith("gemma-") -> textOut.add(name)
                         }
                     }
+                    val safeExtraPool = textOut.filter { m ->
+                        val l = m.lowercase()
+                        !l.contains("-pro") && !l.contains("carbon") && !l.contains("neon")
+                    }
+                    discoveredTextPool.clear()
+                    discoveredTextPool.addAll(safeExtraPool)
+
                     return@withContext FetchedGeminiModels(
                         textModels = textOut.toList(),
                         ttsModels = ttsOut.toList(),
@@ -136,7 +197,9 @@ object GeminiModelCatalog {
         if (cleanKeys.isEmpty()) {
             return@withContext KeyTestSummary(false, 0, 0, "API Key မထည့်ရသေးပါ။")
         }
-        val targetModel = textModel.trim().ifBlank { "gemini-3.5-flash-lite" }
+        val targetModel = textModel.trim()
+            .takeIf { it.isNotBlank() && it.lowercase() !in deprecated404Models }
+            ?: "gemini-3.5-flash-lite"
         val payloadJson = gson.toJson(
             JsonObject().apply {
                 add("contents", JsonArray().apply {
@@ -172,7 +235,7 @@ object GeminiModelCatalog {
                             lastDetail = "HTTP 429 (Temporary rate limit)"
                         }
                         resp.code == 503 -> {
-                            okCount++ // Key authenticated; model temporarily busy
+                            okCount++
                             lastDetail = "Key valid ($targetModel 503 high demand)"
                         }
                         else -> {
@@ -191,9 +254,9 @@ object GeminiModelCatalog {
         val testedLabel = if (cleanKeys.size > maxToTest) " (tested $maxToTest/${cleanKeys.size})" else ""
         val success = okCount > 0 || rateLimitedCount > 0
         val detail = when {
-            okCount > 0 -> "✓ $okCount/$maxToTest keys active$testedLabel · $lastDetail"
-            rateLimitedCount > 0 -> "⚠ $rateLimitedCount/$maxToTest keys valid but rate-limited$testedLabel"
-            else -> "✗ Failed ($lastDetail)"
+            okCount > 0 -> "OK: $okCount/$maxToTest keys active$testedLabel · $lastDetail"
+            rateLimitedCount > 0 -> "WARN: $rateLimitedCount/$maxToTest keys valid but rate-limited$testedLabel"
+            else -> "Failed ($lastDetail)"
         }
         KeyTestSummary(success = success, workingKeys = okCount, totalKeys = cleanKeys.size, detail = detail)
     }

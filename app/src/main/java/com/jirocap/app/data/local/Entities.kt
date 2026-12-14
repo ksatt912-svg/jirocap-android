@@ -35,7 +35,7 @@ enum class TtsEngineType(val id: String, val label: String) {
 
 enum class SynthesisFlowMode(val id: String, val labelMm: String, val labelEn: String) {
     CLASSIC("classic", "Classic (တစ်ကြောင်းချင်း)", "Classic (Line-by-Line)"),
-    FLOW("flow", "Flow (တစ်ဆက်တည်း · Edge)", "Flow (Continuous · Edge)");
+    FLOW("flow", "Flow (တစ်ဆက်တည်း · All TTS)", "Flow (Continuous · All TTS)");
 
     companion object {
         fun fromId(raw: String?): SynthesisFlowMode =

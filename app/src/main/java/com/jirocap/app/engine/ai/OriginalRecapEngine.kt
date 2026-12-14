@@ -587,6 +587,11 @@ object OriginalRecapEngine {
         settings: AppSettings,
         cachedStage1Beats: List<SegmentEntity>,
         cachedCast: List<CastCharacter>,
+        priorCast: List<CastCharacter> = emptyList(),
+        priorLedger: List<ContinuityState> = emptyList(),
+        priorTailText: String = "",
+        rangeStartMs: Long = 0L,
+        rangeEndMs: Long = durationMs,
         workDir: File? = null,
         onProgress: (String, Int) -> Unit
     ): Triple<List<SegmentEntity>, List<CastCharacter>, List<ContinuityState>> {
@@ -596,17 +601,35 @@ object OriginalRecapEngine {
         if (cachedStage1Beats.isNotEmpty()) {
             DiagnosticsLogger.log("OriginalRecap", "Smart Cache hit: reusing ${cachedStage1Beats.size} Stage 1 beats (skipping Gemini video watch)")
             allBeats = cachedStage1Beats.toMutableList()
-            cast = cachedCast
+            cast = cachedCast.ifEmpty { priorCast }
         } else {
-            val totalClips = ceil(durationMs.toDouble() / CLIP_WINDOW_MS.toDouble()).toInt().coerceAtLeast(1)
+            val effectiveStart = rangeStartMs.coerceIn(0L, durationMs.coerceAtLeast(0L))
+            val effectiveEnd = rangeEndMs.coerceIn((effectiveStart + 1_000L).coerceAtMost(durationMs.coerceAtLeast(1_000L)), durationMs.coerceAtLeast(1_000L))
+            val sliceDurationMs = (effectiveEnd - effectiveStart).coerceAtLeast(1_000L)
+            val totalClips = ceil(sliceDurationMs.toDouble() / CLIP_WINDOW_MS.toDouble()).toInt().coerceAtLeast(1)
             val rawBeatsWithClip = mutableListOf<Pair<Int, SegmentEntity>>()
             val clipChars = LinkedHashMap<Int, List<Stage1ClipCharacter>>()
             val rollingMemory = StringBuilder()
 
+            // Seed Stage 1 rolling memory from previous 10-min part / linked episode so characters stay consistent
+            if (priorCast.isNotEmpty()) {
+                rollingMemory.append("KNOWN CAST FROM PREVIOUS PART: ")
+                rollingMemory.append(
+                    priorCast.take(10).joinToString("; ") { c ->
+                        "${c.castId}=${c.name.ifBlank { c.nameMy }} (${c.role.ifBlank { c.look }})"
+                    }
+                )
+            }
+            if (priorLedger.isNotEmpty()) {
+                val prev = priorLedger.last()
+                if (rollingMemory.isNotEmpty()) rollingMemory.append(" | ")
+                rollingMemory.append("PREVIOUS PART END STATE: ${prev.recap.take(220)} ${prev.endState.take(140)}")
+            }
+
             for (clipIdx in 0 until totalClips) {
                 TaskPauseController.awaitIfPaused()
-                val startMs = (clipIdx * CLIP_WINDOW_MS - if (clipIdx > 0) CLIP_OVERLAP_MS else 0L).coerceAtLeast(0L)
-                val endMs = ((clipIdx + 1) * CLIP_WINDOW_MS).coerceAtMost(durationMs)
+                val startMs = (effectiveStart + clipIdx * CLIP_WINDOW_MS - if (clipIdx > 0) CLIP_OVERLAP_MS else 0L).coerceAtLeast(effectiveStart)
+                val endMs = (effectiveStart + (clipIdx + 1) * CLIP_WINDOW_MS).coerceAtMost(effectiveEnd)
                 onProgress("Stage 1: Analyzing clip ${clipIdx + 1}/$totalClips (55s audio + frames)...", (clipIdx * 35) / totalClips)
 
                 val mediaParts = mutableListOf<InlineMediaPart>()
@@ -632,8 +655,8 @@ object OriginalRecapEngine {
                     .mapNotNull { it.dialogueMeaning.ifBlank { it.visualAction }.takeIf(String::isNotBlank) }
                     .joinToString("; ")
                 if (clipSummary.isNotBlank()) {
-                    if (rollingMemory.length > 700) {
-                        rollingMemory.delete(0, rollingMemory.length - 450)
+                    if (rollingMemory.length > 900) {
+                        rollingMemory.delete(0, rollingMemory.length - 550)
                     }
                     if (rollingMemory.isNotEmpty()) rollingMemory.append(" | ")
                     rollingMemory.append("Clip ${clipIdx + 1}: ").append(clipSummary.take(180))
@@ -641,10 +664,19 @@ object OriginalRecapEngine {
             }
 
             onProgress("Stage 2: Cross-Clip Casting Editor...", 45)
-            val castPrompt = buildStage2CastingPrompt(emptyList(), clipChars)
+            val castPrompt = buildStage2CastingPrompt(priorCast, clipChars)
             val castRaw = LlmTranslationEngine.generateText(castPrompt, settings)
             val castRes = parseStage2CastingJson(castRaw)
-            cast = castRes.cast
+            // Merge priorCast + newly discovered cast so locked Burmese names from previous part are preserved
+            val mergedCast = LinkedHashMap<String, CastCharacter>()
+            priorCast.forEach { mergedCast[it.castId] = it }
+            castRes.cast.forEach { incoming ->
+                val prev = mergedCast[incoming.castId]
+                mergedCast[incoming.castId] = if (prev != null && prev.nameMy.isNotBlank() && incoming.nameMy.isBlank()) {
+                    incoming.copy(nameMy = prev.nameMy)
+                } else incoming
+            }
+            cast = mergedCast.values.toList()
 
             // Apply Stage 2 mapping (clipIdx, CHAR_###) -> P### to speakerId, actorsJson, targetsJson, speakerGender
             allBeats = applyStage2CastingToBeats(rawBeatsWithClip, castRes.mapping, cast).toMutableList()
@@ -660,9 +692,9 @@ object OriginalRecapEngine {
         val (allTaggedBeats, activeBeats) = applyStage3BudgetFilter(allBeats, config.budgetMode)
 
         // Stage 4: Batched Narration + WRITTEN CONTINUITY LEDGER + Source-Grounded Self-Repair
-        val ledger = mutableListOf<ContinuityState>()
+        val ledger = mutableListOf<ContinuityState>().apply { addAll(priorLedger.takeLast(4)) }
         val writtenByBeatId = LinkedHashMap<String, Pair<String, String>>()
-        var tailText = ""
+        var tailText = priorTailText.trim()
         val batchSize = 14
         val chunks = activeBeats.chunked(batchSize)
         for ((bIdx, batch) in chunks.withIndex()) {

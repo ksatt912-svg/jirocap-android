@@ -16,11 +16,18 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -58,6 +65,7 @@ import com.jirocap.app.data.local.TtsEngineType
 import com.jirocap.app.data.local.VoiceProfileEntity
 import com.jirocap.app.data.local.WorkflowMode
 import com.jirocap.app.engine.ai.OcrScriptLanguage
+import com.jirocap.app.engine.ai.StoryMemoryBridge
 import com.jirocap.app.engine.tts.TtsOrchestrator
 import com.jirocap.app.engine.tts.VoicePreviewManager
 import com.jirocap.app.engine.tts.VoicePreviewPhase
@@ -76,6 +84,7 @@ fun StudioScreen(
     lang: String
 ) {
     val project by viewModel.activeProject.collectAsState()
+    val allProjects by viewModel.projects.collectAsState()
     val segments by viewModel.activeSegments.collectAsState()
     val renderCfg by viewModel.activeRenderConfig.collectAsState()
     val voices by viewModel.voiceProfiles.collectAsState()
@@ -83,8 +92,12 @@ fun StudioScreen(
     val previewState by viewModel.voicePreviewState.collectAsState()
     val progress by viewModel.orchestrator.progress.collectAsState()
     val isPipelinePaused by viewModel.isPipelinePaused.collectAsState()
+    val selectedPartIndex by viewModel.selectedPartIndex.collectAsState()
+    val navigateToStep by viewModel.navigateToStudioStep.collectAsState()
     val logs by DiagnosticsLogger.logs.collectAsState()
     val seekMs by viewModel.previewSeekMs.collectAsState()
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
 
     val activeProject = project
     if (activeProject == null) {
@@ -109,12 +122,21 @@ fun StudioScreen(
 
     val cfg = renderCfg ?: RenderConfigEntity(activeProject.id)
     var currentStep by remember(activeProject.id) { mutableIntStateOf(activeProject.currentStep.coerceIn(0, 4)) }
+    LaunchedEffect(navigateToStep) {
+        if (navigateToStep != null) {
+            currentStep = navigateToStep!!.coerceIn(0, 4)
+            viewModel.consumeStudioStepNavigation()
+        }
+    }
     var selectedBoxId by remember(activeProject.id) { mutableStateOf<String?>(null) }
     var isPreviewDragging by remember { mutableStateOf(false) }
     var fontPickerForTitle by remember { mutableStateOf(false) }
 
     val srtPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) viewModel.importSrtUri(uri)
+    }
+    val memoryPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) viewModel.importStoryMemoryUri(uri)
     }
     val ownVoicePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) viewModel.importOwnVoiceAudioUri(uri)
@@ -161,6 +183,55 @@ fun StudioScreen(
                     label = { Text(label) }
                 )
             }
+        }
+
+        // Quick 2-Mode Run Bar: Auto All vs Review Script Then Render
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Button(
+                onClick = { viewModel.runAutoAll() },
+                enabled = !progress.isRunning,
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.size(4.dp))
+                Text(
+                    JiroStrings.pick(lang, "Auto အကုန်ထုတ်", "Auto Run All"),
+                    maxLines = 1
+                )
+            }
+            OutlinedButton(
+                onClick = { viewModel.runReviewScriptFirst() },
+                enabled = !progress.isRunning,
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(Icons.Default.EditNote, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.size(4.dp))
+                Text(
+                    JiroStrings.pick(lang, "Script ကြည့်ပြီး Render", "Review Script First"),
+                    maxLines = 1
+                )
+            }
+        }
+
+        // 10-Minute Part Slice & Story Continuity Memory Card (Steps 1 & 2)
+        if (currentStep <= 1) {
+            PartAndMemoryCard(
+                lang = lang,
+                activeProject = activeProject,
+                otherProjects = allProjects.filter { it.id != activeProject.id && (it.castRegistryJson != "[]" || it.continuityLedgerJson != "[]") },
+                selectedPartIndex = selectedPartIndex,
+                onSelectPart = { viewModel.selectPartIndex(it) },
+                onLinkProjectMemory = { viewModel.linkPreviousProjectMemory(it) },
+                onImportMemoryJson = { memoryPicker.launch("*/*") },
+                onExportMemoryJson = {
+                    viewModel.exportStoryMemoryJson { json ->
+                        clipboard.setText(AnnotatedString(json))
+                    }
+                }
+            )
         }
 
         if (progress.isRunning || progress.error != null) {
@@ -319,6 +390,7 @@ fun StudioScreen(
                 onGenerateScript = { viewModel.runScript(forceReanalyze = false) },
                 onUpdateSegment = { viewModel.updateSegment(it) },
                 onJumpVideo = { viewModel.seekPreviewTo(it) },
+                onVoiceAndRender = { viewModel.runVoiceAndRender() },
                 onNext = { currentStep = 3 }
             )
 
@@ -457,6 +529,7 @@ private fun Step3ScriptPanel(
     onGenerateScript: () -> Unit,
     onUpdateSegment: (SegmentEntity) -> Unit,
     onJumpVideo: (Long) -> Unit,
+    onVoiceAndRender: () -> Unit,
     onNext: () -> Unit
 ) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), modifier = Modifier.fillMaxWidth()) {
@@ -595,8 +668,18 @@ private fun Step3ScriptPanel(
                 }
             }
 
-            Button(onClick = onNext, modifier = Modifier.fillMaxWidth()) {
-                Text(JiroStrings.pick(lang, "အသံထုတ်ရန် (Step 4) ဆက်သွားမည်", "Continue to Voice (Step 4)"))
+            Button(
+                onClick = onVoiceAndRender,
+                enabled = !isBusy && segments.any { !it.isSkipped && it.burmeseText.isNotBlank() },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.size(6.dp))
+                Text(JiroStrings.pick(lang, "Script စစ်ပြီးပြီ: အသံ + Video တန်းထုတ်မည်", "Script Approved: Voice + GPU Render"))
+            }
+
+            OutlinedButton(onClick = onNext, modifier = Modifier.fillMaxWidth()) {
+                Text(JiroStrings.pick(lang, "အသံ Setting ချိန်ရန် (Step 4) သွားမည်", "Customize Voice Settings (Step 4)"))
             }
         }
     }
@@ -648,26 +731,34 @@ private fun Step4VoicePanel(
                 }
             }
 
-            // Classic vs Flow toggle (EdgeTTS only for Flow)
+            // Classic vs Flow toggle (Enabled for ALL 4 TTS engines on single-voice narration!)
             Text(JiroStrings.pick(lang, "အသံထုတ်ပုံ (Classic vs Flow)", "Synthesis Mode (Classic vs Flow)"), fontWeight = FontWeight.SemiBold)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SynthesisFlowMode.entries.forEach { fm ->
-                    val enabled = fm == SynthesisFlowMode.CLASSIC || activeEngine == TtsEngineType.EDGE_TTS
                     FilterChip(
                         selected = effectiveFlow == fm,
-                        enabled = enabled,
                         onClick = { onUpdateConfig { it.copy(synthesisFlowModeId = fm.id) } },
                         label = { Text(JiroStrings.pick(lang, fm.labelMm, fm.labelEn)) }
                     )
                 }
             }
-            if (activeEngine != TtsEngineType.EDGE_TTS) {
-                Text(
-                    JiroStrings.pick(lang, "Flow (တစ်ဆက်တည်း) သည် Edge TTS နှင့်သာ အလုပ်လုပ်ပါသည်။", "Flow continuous voice-over requires Edge TTS WordBoundary."),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+            Text(
+                JiroStrings.pick(
+                    lang,
+                    if (effectiveFlow == SynthesisFlowMode.FLOW) {
+                        "Flow ဖွင့်ထားသည်: Edge, Nara, VoxCPM2, Gemini အားလုံး စာပိုဒ်လိုက် တစ်ဆက်တည်း ပြောဟန်ချောချော ထုတ်ပေးမည်။"
+                    } else {
+                        "Classic: တစ်ကြောင်းချင်းစီ သီးသန့်ထုတ်ပေးမည်။"
+                    },
+                    if (effectiveFlow == SynthesisFlowMode.FLOW) {
+                        "Flow enabled: Continuous paragraph synthesis across Edge, Nara, VoxCPM2, and Gemini TTS."
+                    } else {
+                        "Classic: Synthesizes each line individually."
+                    }
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
 
             if (filteredVoices.isNotEmpty()) {
                 val selectedProfile = filteredVoices.firstOrNull { it.voiceCode == renderConfig.ttsVoiceId }
@@ -770,6 +861,134 @@ private fun Step4VoicePanel(
 
             Button(onClick = onNext, modifier = Modifier.fillMaxWidth()) {
                 Text(JiroStrings.pick(lang, "Delogo / Crop / Render (Step 5) သွားမည်", "Continue to Visual & Render (Step 5)"))
+            }
+        }
+    }
+}
+
+@Composable
+private fun PartAndMemoryCard(
+    lang: String,
+    activeProject: ProjectEntity,
+    otherProjects: List<ProjectEntity>,
+    selectedPartIndex: Int?,
+    onSelectPart: (Int?) -> Unit,
+    onLinkProjectMemory: (String) -> Unit,
+    onImportMemoryJson: () -> Unit,
+    onExportMemoryJson: () -> Unit
+) {
+    val partCount = remember(activeProject.sourceDurationMs) {
+        StoryMemoryBridge.computePartCount(activeProject.sourceDurationMs)
+    }
+    val castCount = remember(activeProject.castRegistryJson) {
+        StoryMemoryBridge.parseCast(activeProject.castRegistryJson).size
+    }
+    val ledgerCount = remember(activeProject.continuityLedgerJson) {
+        StoryMemoryBridge.parseLedger(activeProject.continuityLedgerJson).size
+    }
+    val linkedFrom = remember(activeProject.contextMemoryJson) {
+        StoryMemoryBridge.readLinkedSourceLabel(activeProject.contextMemoryJson)
+    }
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                JiroStrings.pick(
+                    lang,
+                    "10-Min အပိုင်းလိုက် Render & ဇာတ်လမ်း Memory ချိတ်ဆက်မှု",
+                    "10-Min Part Slicing & Story Continuity Memory"
+                ),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+
+            if (partCount > 1) {
+                Text(
+                    JiroStrings.pick(
+                        lang,
+                        "API Key မပူအောင် 10 မိနစ်တစ်ပိုင်းစီ ရွေးထုတ်ပြီး နောက်အပိုင်းမှာ အရင် Memory အလိုအလျောက် ဆက်ယူနိုင်ပါသည်။",
+                        "Process 10-minute parts so API keys rest; Cast & Continuity carry over automatically."
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(
+                        selected = selectedPartIndex == null,
+                        onClick = { onSelectPart(null) },
+                        label = { Text(JiroStrings.pick(lang, "အပြည့် (Full)", "Full Video")) }
+                    )
+                    for (pIdx in 0 until partCount) {
+                        FilterChip(
+                            selected = selectedPartIndex == pIdx,
+                            onClick = { onSelectPart(pIdx) },
+                            label = { Text(StoryMemoryBridge.formatPartLabel(activeProject.sourceDurationMs, pIdx)) }
+                        )
+                    }
+                }
+            }
+
+            if (castCount > 0 || ledgerCount > 0 || !linkedFrom.isNullOrBlank()) {
+                Text(
+                    text = JiroStrings.pick(
+                        lang,
+                        "Memory Active: ဇာတ်ကောင် $castCount ဦး · Ledger $ledgerCount ခု" +
+                            if (!linkedFrom.isNullOrBlank()) " (From: $linkedFrom)" else "",
+                        "Memory Active: $castCount cast · $ledgerCount continuity entries" +
+                            if (!linkedFrom.isNullOrBlank()) " (From: $linkedFrom)" else ""
+                    ),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            if (otherProjects.isNotEmpty()) {
+                Text(
+                    JiroStrings.pick(lang, "အရင် Project မှ Memory တိုက်ရိုက်ယူမည်:", "Import Memory from Previous Project:"),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    otherProjects.take(6).forEach { prev ->
+                        OutlinedButton(onClick = { onLinkProjectMemory(prev.id) }) {
+                            Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.size(4.dp))
+                            Text(prev.title.take(18))
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onImportMemoryJson,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(JiroStrings.pick(lang, "Memory (.json) ထည့်", "Import Memory"))
+                }
+                OutlinedButton(
+                    onClick = onExportMemoryJson,
+                    enabled = castCount > 0 || ledgerCount > 0,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(JiroStrings.pick(lang, "Memory သိမ်း/Copy", "Export Memory"))
+                }
             }
         }
     }

@@ -326,6 +326,40 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
 
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            JiroStrings.pick(
+                                lang,
+                                "အဆင်ပြေသမျှ Gemini Model အားလုံး Auto-Fallback (${GeminiModelCatalog.defaultTextFallbackChain.size} ခု)",
+                                "Auto-Fallback Across All ${GeminiModelCatalog.defaultTextFallbackChain.size} Working Models"
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            JiroStrings.pick(
+                                lang,
+                                "Primary + Fallback ၂ ခု ပြည့်သွားရင် ကျန် working Flash/Lite/Gemma model တွေဆီ အလိုအလျောက် ဆက်လှည့်သုံးမည်",
+                                "Automatically rotates through all active Flash/Lite/Gemma models if primary models hit 429/503"
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = draft.useAllGeminiModelsPool,
+                        onCheckedChange = { enabled ->
+                            draft = draft.copy(useAllGeminiModelsPool = enabled)
+                            onSaveSettings(draft)
+                        }
+                    )
+                }
+
                 Text(
                     JiroStrings.pick(lang, "Gemini TTS Model ရွေးပါ", "Gemini TTS Model"),
                     style = MaterialTheme.typography.labelLarge,

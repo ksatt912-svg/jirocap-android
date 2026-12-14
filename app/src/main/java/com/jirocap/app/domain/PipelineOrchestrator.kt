@@ -95,32 +95,42 @@ class PipelineOrchestrator(
     private fun projectDir(projectId: String): File =
         File(context.filesDir, "projects/$projectId").apply { mkdirs() }
 
-    private fun computeStage1CacheHash(project: ProjectEntity): String =
-        "${project.sourceVideoPath}|${project.sourceDurationMs}|stage1_v2"
+    private fun computeStage1CacheHash(project: ProjectEntity, partIndex: Int? = null): String =
+        "${project.sourceVideoPath}|${project.sourceDurationMs}|part=${partIndex ?: "full"}|stage1_v3"
 
     suspend fun runExtractAudioOrOcr(
         projectId: String,
         useOcr: Boolean,
-        ocrLang: OcrScriptLanguage = OcrScriptLanguage.CHINESE
+        ocrLang: OcrScriptLanguage = OcrScriptLanguage.CHINESE,
+        partIndex: Int? = null
     ) = withContext(Dispatchers.IO) {
         try {
             val project = db.projectDao().getById(projectId) ?: error("Project not found")
             val settings = settingsStore.getSnapshot()
             val dir = projectDir(projectId)
+            val (rangeStartMs, rangeEndMs) = StoryMemoryBridge.computePartRangeMs(project.sourceDurationMs, partIndex)
+            val partTag = if (partIndex != null) " (${StoryMemoryBridge.formatPartLabel(project.sourceDurationMs, partIndex)})" else ""
             val segments = if (useOcr) {
-                report(1, "Reading hardcoded subtitles (ML Kit OCR)...", 10)
+                report(1, "Reading hardcoded subtitles$partTag (ML Kit OCR)...", 10)
                 VideoOcrEngine.extractHardcodedSubtitles(
                     videoPath = project.sourceVideoPath,
                     projectId = projectId,
                     durationMs = project.sourceDurationMs,
                     language = ocrLang
-                ) { pct -> report(1, "OCR scanning frames ($pct%)...", pct) }
+                ) { pct -> report(1, "OCR scanning frames$partTag ($pct%)...", pct) }
+                    .filter { partIndex == null || (it.startMs in rangeStartMs..rangeEndMs) }
             } else {
-                report(1, "Extracting audio for transcription...", 15)
+                report(1, "Extracting audio$partTag for transcription...", 15)
                 val wav = File(dir, "source_speech.wav")
-                AudioExtractor.decodeAudioToMonoWav(File(project.sourceVideoPath), wav, targetSampleRate = 16_000)
-                report(1, "Transcribing speech (Whisper/Gemini)...", 55)
-                TranscriptionEngine.transcribeAudioFile(wav, projectId, settings)
+                AudioExtractor.decodeAudioToMonoWav(
+                    inputFile = File(project.sourceVideoPath),
+                    outputWav = wav,
+                    targetSampleRate = 16_000,
+                    startMs = rangeStartMs,
+                    endMs = rangeEndMs
+                )
+                report(1, "Transcribing speech$partTag (Whisper/Gemini)...", 55)
+                TranscriptionEngine.transcribeAudioFile(wav, projectId, settings, offsetMs = rangeStartMs)
             }
             db.segmentDao().deleteByProject(projectId)
             db.segmentDao().upsertAll(segments)
@@ -131,7 +141,7 @@ class PipelineOrchestrator(
                     updatedAtMs = System.currentTimeMillis()
                 )
             )
-            finish(2, "Extracted ${segments.size} lines")
+            finish(2, "Extracted ${segments.size} lines$partTag")
         } catch (ce: CancellationException) {
             markCancelled()
             throw ce
@@ -155,7 +165,11 @@ class PipelineOrchestrator(
         DiagnosticsLogger.success("SRT", "Imported ${parsed.size} subtitle lines")
     }
 
-    suspend fun runScriptGeneration(projectId: String, forceReanalyzeVideo: Boolean = false) = withContext(Dispatchers.IO) {
+    suspend fun runScriptGeneration(
+        projectId: String,
+        forceReanalyzeVideo: Boolean = false,
+        partIndex: Int? = null
+    ) = withContext(Dispatchers.IO) {
         try {
             val project = db.projectDao().getById(projectId) ?: error("Project not found")
             val settings = settingsStore.getSnapshot()
@@ -165,16 +179,34 @@ class PipelineOrchestrator(
 
             when (project.mode()) {
                 WorkflowMode.ORIGINAL_RECAP -> {
-                    val expectedHash = computeStage1CacheHash(project)
+                    val expectedHash = computeStage1CacheHash(project, partIndex)
                     val cacheValid = !forceReanalyzeVideo &&
                         project.stage1CacheHash == expectedHash &&
                         existingSegments.any { it.beatId.isNotBlank() }
                     val cachedBeats = if (cacheValid) existingSegments else emptyList()
-                    val cachedCast: List<CastCharacter> = if (cacheValid) {
-                        runCatching {
-                            gson.fromJson<List<CastCharacter>>(project.castRegistryJson, castListType)
-                        }.getOrNull().orEmpty()
-                    } else emptyList()
+                    val existingCast = StoryMemoryBridge.parseCast(project.castRegistryJson)
+                    val cachedCast = if (cacheValid) existingCast else emptyList()
+
+                    // When starting a fresh part (or with linked memory), carry over prior cast, ledger, and narration tail!
+                    val priorCast = if (!cacheValid) existingCast else emptyList()
+                    val priorLedger = if (!cacheValid) StoryMemoryBridge.parseLedger(project.continuityLedgerJson) else emptyList()
+                    val priorTail = if (!cacheValid) {
+                        val savedTail = StoryMemoryBridge.readPriorTailText(project.contextMemoryJson)
+                        val prevPartSegmentsTail = existingSegments
+                            .filter { !it.isSkipped && it.burmeseText.isNotBlank() }
+                            .takeLast(2)
+                            .joinToString(" ") { it.burmeseText.trim() }
+                        prevPartSegmentsTail.ifBlank { savedTail }
+                    } else ""
+
+                    val (rangeStartMs, rangeEndMs) = StoryMemoryBridge.computePartRangeMs(project.sourceDurationMs, partIndex)
+                    val partLabel = StoryMemoryBridge.formatPartLabel(project.sourceDurationMs, partIndex)
+                    if (priorCast.isNotEmpty() || priorLedger.isNotEmpty()) {
+                        DiagnosticsLogger.info(
+                            "Memory",
+                            "Carrying story continuity into $partLabel (cast=${priorCast.size}, ledger=${priorLedger.size})"
+                        )
+                    }
 
                     val (finalBeats, cast, ledger) = OriginalRecapEngine.runFull4StagePipeline(
                         projectId = projectId,
@@ -184,22 +216,39 @@ class PipelineOrchestrator(
                         settings = settings,
                         cachedStage1Beats = cachedBeats,
                         cachedCast = cachedCast,
+                        priorCast = priorCast,
+                        priorLedger = priorLedger,
+                        priorTailText = priorTail,
+                        rangeStartMs = rangeStartMs,
+                        rangeEndMs = rangeEndMs,
                         workDir = File(projectDir(projectId), "stage1_tmp")
                     ) { msg, pct -> report(2, msg, pct) }
+
+                    val newTail = finalBeats
+                        .filter { !it.isSkipped && it.burmeseText.isNotBlank() }
+                        .takeLast(2)
+                        .joinToString(" ") { it.burmeseText.trim() }
+                    val updatedCtx = StoryMemoryBridge.withTailSaved(
+                        contextMemoryJson = project.contextMemoryJson,
+                        tailText = newTail,
+                        sourceTitle = project.title,
+                        partLabel = partLabel
+                    )
 
                     db.segmentDao().deleteByProject(projectId)
                     db.segmentDao().upsertAll(finalBeats)
                     db.projectDao().update(
                         project.copy(
                             castRegistryJson = gson.toJson(cast),
-                            continuityLedgerJson = gson.toJson(ledger),
+                            continuityLedgerJson = gson.toJson(ledger.takeLast(8)),
+                            contextMemoryJson = updatedCtx,
                             stage1CacheHash = expectedHash,
                             currentStep = 3,
                             updatedAtMs = System.currentTimeMillis()
                         )
                     )
                     val activeCount = finalBeats.count { !it.isSkipped }
-                    finish(3, "Original Recap ready ($activeCount/${finalBeats.size} active beats)")
+                    finish(3, "Original Recap ready [$partLabel] ($activeCount/${finalBeats.size} active beats)")
                 }
 
                 WorkflowMode.DUBBING -> {
@@ -433,13 +482,18 @@ class PipelineOrchestrator(
         }
     }
 
-    suspend fun runRenderAndExport(projectId: String, saveToGallery: Boolean = true) = withContext(Dispatchers.IO) {
+    suspend fun runRenderAndExport(
+        projectId: String,
+        saveToGallery: Boolean = true,
+        partIndex: Int? = null
+    ) = withContext(Dispatchers.IO) {
         try {
             val project = db.projectDao().getById(projectId) ?: error("Project not found")
             val segments = db.segmentDao().getByProject(projectId)
             val renderCfg = db.renderConfigDao().getByProject(projectId) ?: RenderConfigEntity(projectId)
             val dir = projectDir(projectId)
-            val outMp4 = File(dir, "JiroCap_${project.id.take(6)}_${System.currentTimeMillis()}.mp4")
+            val partSuffix = if (partIndex != null) "_Part${partIndex + 1}" else ""
+            val outMp4 = File(dir, "JiroCap_${project.id.take(6)}${partSuffix}_${System.currentTimeMillis()}.mp4")
 
             RenderEngine.renderProject(
                 context = context,
@@ -451,15 +505,55 @@ class PipelineOrchestrator(
             ) { msg, pct -> report(4, msg, pct) }
 
             if (saveToGallery) {
-                GalleryExportHelper.saveMp4ToGallery(context, outMp4, "${project.title}_JiroCap.mp4")
+                GalleryExportHelper.saveMp4ToGallery(context, outMp4, "${project.title}${partSuffix}_JiroCap.mp4")
             }
             db.projectDao().update(project.copy(outputVideoPath = outMp4.absolutePath, updatedAtMs = System.currentTimeMillis()))
-            finish(4, "Exported to Gallery: ${outMp4.name}")
+            finish(4, "Exported to Gallery: ${project.title}${partSuffix}_JiroCap.mp4")
         } catch (ce: CancellationException) {
             markCancelled()
             throw ce
         } catch (t: Throwable) {
             fail(4, t)
         }
+    }
+
+    /**
+     * One-tap Auto All pipeline: Extract (if needed) -> Script -> TTS Voice -> GPU Render & Save to Gallery.
+     */
+    suspend fun runAutoFullPipeline(projectId: String, partIndex: Int? = null) {
+        val project = db.projectDao().getById(projectId) ?: return
+        val existingSegments = db.segmentDao().getByProject(projectId)
+        if (project.mode() != WorkflowMode.ORIGINAL_RECAP && existingSegments.isEmpty()) {
+            runExtractAudioOrOcr(projectId, useOcr = false, partIndex = partIndex)
+            if (_progress.value.error != null) return
+        }
+        runScriptGeneration(projectId, forceReanalyzeVideo = false, partIndex = partIndex)
+        if (_progress.value.error != null) return
+        runVoiceSynthesis(projectId)
+        if (_progress.value.error != null) return
+        runRenderAndExport(projectId, saveToGallery = true, partIndex = partIndex)
+    }
+
+    /**
+     * Post-review completion: after user edits Script in Step 3, runs TTS Voice -> GPU Render & Gallery save.
+     */
+    suspend fun runVoiceAndRender(projectId: String, partIndex: Int? = null) {
+        runVoiceSynthesis(projectId)
+        if (_progress.value.error != null) return
+        runRenderAndExport(projectId, saveToGallery = true, partIndex = partIndex)
+    }
+
+    /**
+     * Review-first flow: runs Extract (if needed) + Script Generation and stops cleanly for user Script review.
+     */
+    suspend fun runScriptForReview(projectId: String, partIndex: Int? = null): Boolean {
+        val project = db.projectDao().getById(projectId) ?: return false
+        val existingSegments = db.segmentDao().getByProject(projectId)
+        if (project.mode() != WorkflowMode.ORIGINAL_RECAP && existingSegments.isEmpty()) {
+            runExtractAudioOrOcr(projectId, useOcr = false, partIndex = partIndex)
+            if (_progress.value.error != null) return false
+        }
+        runScriptGeneration(projectId, forceReanalyzeVideo = false, partIndex = partIndex)
+        return _progress.value.error == null
     }
 }

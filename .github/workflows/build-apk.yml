@@ -47,20 +47,15 @@ jobs:
           SIGNING_KEY_PASS: ${{ secrets.SIGNING_KEY_PASS }}
         run: |
           KS_PATH="$RUNNER_TEMP/jirocap-signing.p12"
-          if [ -n "$SIGNING_KEYSTORE_B64" ]; then
-            printf '%s' "$SIGNING_KEYSTORE_B64" | base64 --decode > "$KS_PATH"
-            echo "KS_PASS=$SIGNING_KEYSTORE_PASS" >> "$GITHUB_ENV"
-            echo "KS_ALIAS=$SIGNING_KEY_ALIAS" >> "$GITHUB_ENV"
-            echo "KS_KEY_PASS=$SIGNING_KEY_PASS" >> "$GITHUB_ENV"
-          else
-            keytool -genkeypair -v -keystore "$KS_PATH" -storetype PKCS12 \
-              -alias jirocap -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass jirocap2026 -keypass jirocap2026 \
-              -dname "CN=JiroCap, OU=Studio, O=JiroCap, L=Yangon, ST=Yangon, C=MM"
-            echo "KS_PASS=jirocap2026" >> "$GITHUB_ENV"
-            echo "KS_ALIAS=jirocap" >> "$GITHUB_ENV"
-            echo "KS_KEY_PASS=jirocap2026" >> "$GITHUB_ENV"
+          if [ -z "$SIGNING_KEYSTORE_B64" ]; then
+            echo "ERROR: SIGNING_KEYSTORE_B64 secret is missing; refusing ephemeral signing so in-place updates never break."
+            exit 1
           fi
+          printf '%s' "$SIGNING_KEYSTORE_B64" | base64 --decode > "$KS_PATH"
+          keytool -list -keystore "$KS_PATH" -storetype PKCS12 -storepass "$SIGNING_KEYSTORE_PASS"
+          echo "KS_PASS=$SIGNING_KEYSTORE_PASS" >> "$GITHUB_ENV"
+          echo "KS_ALIAS=$SIGNING_KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "KS_KEY_PASS=$SIGNING_KEY_PASS" >> "$GITHUB_ENV"
           echo "KS_FILE=$KS_PATH" >> "$GITHUB_ENV"
 
       - name: Build Signed Release APK
