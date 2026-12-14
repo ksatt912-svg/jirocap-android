@@ -104,6 +104,33 @@ object VoxCpmClient {
         return "https://$trimmed"
     }
 
+    /**
+     * Quick health probe. Returns a human-readable reason ONLY when the server is definitively
+     * unusable (Modal workspace disabled/out of credits, app stopped/not deployed). Cold starts,
+     * timeouts and network blips return null so normal retries still apply.
+     */
+    suspend fun preflightUnavailableReason(serverUrl: String): String? = withContext(Dispatchers.IO) {
+        val baseUrl = normalizeServerUrl(serverUrl) ?: return@withContext null
+        if (!baseUrl.contains(".modal.run", ignoreCase = true)) return@withContext null
+        runCatching {
+            val req = Request.Builder().url("$baseUrl/api/health").get().build()
+            HttpClientProvider.standard.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty().trim()
+                val low = body.lowercase()
+                if (resp.isSuccessful) return@use null
+                when {
+                    "workspace" in low && "disabled" in low ->
+                        "Modal workspace is disabled (credits/billing). Re-enable it on modal.com. [$body]"
+                    resp.code == 404 && "modal-http" in low ->
+                        "Modal app is stopped or not deployed. Redeploy voxcpm2-fast. [${body.take(120)}]"
+                    resp.code == 402 || resp.code == 403 && "modal" in low ->
+                        "Modal access refused (HTTP ${resp.code}). [${body.take(120)}]"
+                    else -> null
+                }
+            }
+        }.getOrNull()
+    }
+
     suspend fun synthesizeClone(
         serverUrl: String,
         text: String,
@@ -123,6 +150,10 @@ object VoxCpmClient {
         }
         require(referenceAudioFile.length() <= MAX_REFERENCE_BYTES) {
             "Reference voice audio must be 10 MB or smaller (15-30 seconds of clean speech is ideal)"
+        }
+
+        preflightUnavailableReason(baseUrl)?.let { reason ->
+            error("VoxCPM2 server unavailable: $reason")
         }
 
         val isHfHost = baseUrl.contains(".hf.space", ignoreCase = true)

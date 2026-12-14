@@ -130,6 +130,33 @@ object TtsOrchestrator {
         onSegmentReady: suspend (SegmentEntity) -> Unit = {},
         onProgress: (String, Int) -> Unit
     ): List<SegmentEntity> {
+        if (TtsEngineType.fromId(renderConfig.ttsEngineId) == TtsEngineType.VOXCPM2) {
+            val reason = VoxCpmClient.preflightUnavailableReason(settings.voxCpmEndpointUrl)
+            if (reason != null) {
+                DiagnosticsLogger.warn(
+                    "TTS",
+                    "VoxCPM2 unavailable -> auto-switching this run to Edge TTS (my-MM-NilarNeural). Reason: $reason"
+                )
+                val edgeSegments = segments.map { s ->
+                    if (s.assignedVoiceId.startsWith("my-MM")) s else s.copy(assignedVoiceId = "")
+                }
+                return synthesizeProjectSegments(
+                    context = context,
+                    projectDir = projectDir,
+                    segments = edgeSegments,
+                    renderConfig = renderConfig.copy(
+                        ttsEngineId = TtsEngineType.EDGE_TTS.id,
+                        ttsVoiceId = if (renderConfig.ttsVoiceId.startsWith("my-MM")) renderConfig.ttsVoiceId else "my-MM-NilarNeural"
+                    ),
+                    settings = settings,
+                    voiceProfiles = voiceProfiles,
+                    workflowMode = workflowMode,
+                    onSegmentReady = onSegmentReady,
+                    onProgress = onProgress
+                )
+            }
+        }
+
         val ttsDir = File(projectDir, "tts").apply { mkdirs() }
         val engine = TtsEngineType.fromId(renderConfig.ttsEngineId)
         val activeSegments = segments.filter { !it.isSkipped && it.burmeseText.isNotBlank() }
