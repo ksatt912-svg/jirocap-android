@@ -5,7 +5,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.MovieEdit
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -57,7 +57,7 @@ fun JiroCapRoot(viewModel: MainViewModel) {
                 NavigationBarItem(
                     selected = activeTab == 1,
                     onClick = { viewModel.selectTab(1) },
-                    icon = { Icon(Icons.Default.MovieEdit, contentDescription = "Studio") },
+                    icon = { Icon(Icons.Default.Movie, contentDescription = "Studio") },
                     label = { Text("Studio") }
                 )
                 NavigationBarItem(

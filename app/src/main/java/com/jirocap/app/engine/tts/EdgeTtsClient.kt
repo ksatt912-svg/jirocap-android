@@ -66,15 +66,16 @@ object EdgeTtsClient {
         pitchHz: Int,
         enableWordBoundary: Boolean
     ): EdgeSynthesisResult = withContext(Dispatchers.IO) {
-        val secMsGec = EdgeTtsDrm.generateSecMsGec()
-        val connId = UUID.randomUUID().toString().replace("-", "")
-        val url = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1" +
-            "?TrustedClientToken=$TRUSTED_CLIENT_TOKEN&Sec-MS-GEC=$secMsGec&Sec-MS-GEC-Version=${EdgeTtsDrm.SEC_MS_GEC_VERSION}&ConnectionId=$connId"
+        val secMsGec = EdgeTtsDrm.generateSecMsGecV2()
+        val connId = EdgeTtsDrm.generateConnectionId()
+        val url = "${EdgeTtsDrm.WSS_BASE_URL}" +
+            "?TrustedClientToken=${EdgeTtsDrm.TRUSTED_CLIENT_TOKEN}&Sec-MS-GEC=$secMsGec&Sec-MS-GEC-Version=${EdgeTtsDrm.SEC_MS_GEC_VERSION}&ConnectionId=$connId"
 
         val request = Request.Builder()
             .url(url)
-            .header("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold")
-            .header("User-Agent", HttpClientProvider.BROWSER_USER_AGENT)
+            .header("Origin", EdgeTtsDrm.EDGE_ORIGIN)
+            .header("User-Agent", EdgeTtsDrm.EDGE_USER_AGENT)
+            .header("Cookie", "muid=${EdgeTtsDrm.generateMuid()};")
             .header("Pragma", "no-cache")
             .header("Cache-Control", "no-cache")
             .build()
