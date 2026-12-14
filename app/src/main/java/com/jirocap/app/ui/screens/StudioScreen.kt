@@ -1,0 +1,572 @@
+package com.jirocap.app.ui.screens
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.jirocap.app.data.local.DubAudioMixMode
+import com.jirocap.app.data.local.NarratorPov
+import com.jirocap.app.data.local.ProjectEntity
+import com.jirocap.app.data.local.RecapBudgetMode
+import com.jirocap.app.data.local.RenderConfigEntity
+import com.jirocap.app.data.local.SegmentEntity
+import com.jirocap.app.data.local.SynthesisFlowMode
+import com.jirocap.app.data.local.TellingStyleMode
+import com.jirocap.app.data.local.TtsEngineType
+import com.jirocap.app.data.local.VoiceProfileEntity
+import com.jirocap.app.data.local.WorkflowMode
+import com.jirocap.app.engine.ai.OcrScriptLanguage
+import com.jirocap.app.engine.tts.TtsOrchestrator
+import com.jirocap.app.ui.MainViewModel
+import com.jirocap.app.ui.components.InteractivePreviewStage
+import com.jirocap.app.ui.components.VisualFinishPanels
+import com.jirocap.app.ui.i18n.JiroStrings
+import kotlin.math.roundToInt
+
+@Composable
+fun StudioScreen(
+    viewModel: MainViewModel,
+    lang: String
+) {
+    val project by viewModel.activeProject.collectAsState()
+    val segments by viewModel.activeSegments.collectAsState()
+    val renderCfg by viewModel.activeRenderConfig.collectAsState()
+    val voices by viewModel.voiceProfiles.collectAsState()
+    val progress by viewModel.orchestrator.progress.collectAsState()
+    val seekMs by viewModel.previewSeekMs.collectAsState()
+
+    val activeProject = project
+    if (activeProject == null) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                JiroStrings.pick(lang, "Project မရွေးရသေးပါ။ Home မှာ ဗီဒီယိုတစ်ခု အရင်ရွေးပါ။", "No active project. Select or create a project in Home."),
+                style = MaterialTheme.typography.bodyLarge
+            )
+            Spacer(Modifier.height(12.dp))
+            Button(onClick = { viewModel.selectTab(0) }) {
+                Text(JiroStrings.pick(lang, "Home သို့သွားမည်", "Go to Home"))
+            }
+        }
+        return
+    }
+
+    val cfg = renderCfg ?: RenderConfigEntity(activeProject.id)
+    var currentStep by remember(activeProject.id) { mutableIntStateOf(activeProject.currentStep.coerceIn(0, 4)) }
+    var selectedBoxId by remember(activeProject.id) { mutableStateOf<String?>(null) }
+    var fontPickerForTitle by remember { mutableStateOf(false) }
+
+    val srtPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) viewModel.importSrtUri(uri)
+    }
+    val ownVoicePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) viewModel.importOwnVoiceAudioUri(uri)
+    }
+    val bgmPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) viewModel.importBgmUri(uri)
+    }
+    val fontPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) viewModel.importCustomFontUri(uri, forTitle = fontPickerForTitle)
+    }
+
+    val stepLabels = listOf(
+        JiroStrings.pick(lang, "၁။ Video", "1. Import"),
+        JiroStrings.pick(lang, "၂။ ဖတ်/ခွဲ", "2. Extract"),
+        JiroStrings.pick(lang, "၃။ Script", "3. Script"),
+        JiroStrings.pick(lang, "၄။ အသံ", "4. Voice"),
+        JiroStrings.pick(lang, "၅။ Render", "5. Visual")
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // Header + Stepper
+        Text(
+            text = "${activeProject.title} · ${JiroStrings.pick(lang, activeProject.mode().labelMm, activeProject.mode().labelEn)}",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            stepLabels.forEachIndexed { idx, label ->
+                FilterChip(
+                    selected = currentStep == idx,
+                    onClick = { currentStep = idx },
+                    label = { Text(label) }
+                )
+            }
+        }
+
+        if (progress.isRunning || progress.error != null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = progress.error ?: "${progress.message} (${progress.percent}%)",
+                        color = if (progress.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (progress.isRunning) {
+                        LinearProgressIndicator(
+                            progress = { (progress.percent / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+        }
+
+        // Interactive WYSIWYG Preview Stage (always available in Steps 2..4 so tapping script jumps video!)
+        if (currentStep >= 2) {
+            InteractivePreviewStage(
+                videoPath = activeProject.sourceVideoPath,
+                srcWidth = activeProject.sourceWidth,
+                srcHeight = activeProject.sourceHeight,
+                renderConfig = cfg,
+                seekToMs = seekMs,
+                onSeekConsumed = { viewModel.consumePreviewSeek() },
+                selectedBoxId = selectedBoxId,
+                onSelectBox = { selectedBoxId = it },
+                onUpdateBoxes = { viewModel.updateDelogoBoxes(it) },
+                onUpdatePanZoom = { z, px, py ->
+                    viewModel.updateActiveRenderConfig { it.copy(zoom = z, panX = px, panY = py) }
+                },
+                onUpdateTitlePos = { x, y ->
+                    viewModel.updateActiveRenderConfig { c ->
+                        val next = c.toTitleConfig().copy(posX = x, posY = y)
+                        c.copy(titleConfigJson = RenderConfigEntity.encodeTitleConfig(next))
+                    }
+                },
+                onUpdateSubtitleY = { y ->
+                    viewModel.updateActiveRenderConfig { it.copy(subtitlePosY = y) }
+                },
+                sampleSubtitle = segments.firstOrNull { it.burmeseText.isNotBlank() }?.burmeseText.orEmpty()
+            )
+        }
+
+        when (currentStep) {
+            0 -> Step1ImportPanel(lang, activeProject, onPickBgm = { bgmPicker.launch("audio/*") }, onSwitchMode = { mode ->
+                viewModel.updateActiveProject { it.copy(workflowMode = mode.id) }
+            }, onNext = { currentStep = 1 })
+
+            1 -> Step2ExtractPanel(
+                lang = lang,
+                project = activeProject,
+                segmentCount = segments.size,
+                isBusy = progress.isRunning,
+                onAudioTranscribe = { viewModel.runExtract(useOcr = false) },
+                onOcrExtract = { ocrLang -> viewModel.runExtract(useOcr = true, lang = ocrLang) },
+                onImportSrt = { srtPicker.launch("*/*") },
+                onRunOriginalRecap4Stage = { force -> viewModel.runScript(forceReanalyze = force) },
+                onNext = { currentStep = 2 }
+            )
+
+            2 -> Step3ScriptPanel(
+                lang = lang,
+                project = activeProject,
+                segments = segments,
+                isBusy = progress.isRunning,
+                onUpdateProject = { viewModel.updateActiveProject(it) },
+                onGenerateScript = { viewModel.runScript(forceReanalyze = false) },
+                onUpdateSegment = { viewModel.updateSegment(it) },
+                onJumpVideo = { viewModel.seekPreviewTo(it) },
+                onNext = { currentStep = 3 }
+            )
+
+            3 -> Step4VoicePanel(
+                lang = lang,
+                project = activeProject,
+                renderConfig = cfg,
+                voices = voices,
+                isBusy = progress.isRunning,
+                onUpdateConfig = { viewModel.updateActiveRenderConfig(it) },
+                onSynthesize = { viewModel.runVoice() },
+                onImportOwnVoice = { ownVoicePicker.launch("audio/*") },
+                onNext = { currentStep = 4 }
+            )
+
+            4 -> VisualFinishPanels(
+                lang = lang,
+                mode = activeProject.mode(),
+                renderConfig = cfg,
+                selectedBoxId = selectedBoxId,
+                onSelectBox = { selectedBoxId = it },
+                onAddDelogoBox = { viewModel.addDelogoBox() },
+                onUpdateBoxes = { viewModel.updateDelogoBoxes(it) },
+                onUpdateConfig = { viewModel.updateActiveRenderConfig(it) },
+                onPickCustomFont = { forTitle ->
+                    fontPickerForTitle = forTitle
+                    fontPicker.launch("*/*")
+                },
+                onRenderExport = { viewModel.runRender() },
+                isRendering = progress.isRunning
+            )
+        }
+
+        Spacer(Modifier.height(24.dp))
+    }
+}
+
+@Composable
+private fun Step1ImportPanel(
+    lang: String,
+    project: ProjectEntity,
+    onPickBgm: () -> Unit,
+    onSwitchMode: (WorkflowMode) -> Unit,
+    onNext: () -> Unit
+) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("${JiroStrings.pick(lang, "ဗီဒီယို", "Source Video")}: ${project.title} (${project.sourceDurationMs / 1000}s · ${project.sourceWidth}x${project.sourceHeight})", fontWeight = FontWeight.SemiBold)
+            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                WorkflowMode.entries.forEach { m ->
+                    FilterChip(
+                        selected = project.mode() == m,
+                        onClick = { onSwitchMode(m) },
+                        label = { Text(JiroStrings.pick(lang, m.labelMm, m.labelEn)) }
+                    )
+                }
+            }
+            OutlinedButton(onClick = onPickBgm) {
+                Text(JiroStrings.pick(lang, "နောက်ခံ BGM MP3/WAV ထည့်မည် (မထည့်လည်းရ)", "Import Optional BGM (MP3/WAV)"))
+            }
+            Button(onClick = onNext, modifier = Modifier.fillMaxWidth()) {
+                Text(JiroStrings.pick(lang, "အဆင့် ၂ ဆက်သွားမည်", "Continue to Step 2"))
+            }
+        }
+    }
+}
+
+@Composable
+private fun Step2ExtractPanel(
+    lang: String,
+    project: ProjectEntity,
+    segmentCount: Int,
+    isBusy: Boolean,
+    onAudioTranscribe: () -> Unit,
+    onOcrExtract: (OcrScriptLanguage) -> Unit,
+    onImportSrt: () -> Unit,
+    onRunOriginalRecap4Stage: (Boolean) -> Unit,
+    onNext: () -> Unit
+) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (project.mode() == WorkflowMode.ORIGINAL_RECAP) {
+                Text(
+                    JiroStrings.pick(
+                        lang,
+                        "Original Recap: ဗီဒီယိုကို 55s အပိုင်းလိုက် Gemini ကြည့်ပြီး Cast Registry + Beat 1-5 + Continuity Narration ထုတ်ပါမည်။",
+                        "Original Recap analyzes video in 55s windows with Cross-Clip Casting, 1-5 Beat Scoring, and Written Continuity Ledger."
+                    ),
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Button(onClick = { onRunOriginalRecap4Stage(false) }, enabled = !isBusy, modifier = Modifier.fillMaxWidth()) {
+                    Text(JiroStrings.pick(lang, if (segmentCount > 0) "Smart Cache ဖြင့် Script ပြန်ရေးမည်" else "Original Recap 4-Stage စတင်မည်", if (segmentCount > 0) "Re-write Script (Smart Cache)" else "Start 4-Stage Original Recap"))
+                }
+                if (segmentCount > 0) {
+                    OutlinedButton(onClick = { onRunOriginalRecap4Stage(true) }, enabled = !isBusy, modifier = Modifier.fillMaxWidth()) {
+                        Text(JiroStrings.pick(lang, "ဗီဒီယို အစကနေ ပြန်ကြည့်မည် (Clear Cache)", "Re-watch Video from Scratch"))
+                    }
+                }
+            } else {
+                Text(JiroStrings.pick(lang, "စာသားထုတ်မည့် နည်းလမ်း ရွေးပါ ($segmentCount ကြောင်း ရှိပြီး)", "Extract Source Lines ($segmentCount ready)"), fontWeight = FontWeight.SemiBold)
+                Button(onClick = onAudioTranscribe, enabled = !isBusy, modifier = Modifier.fillMaxWidth()) {
+                    Text(JiroStrings.pick(lang, "အသံနားထောင်ပြီး စာထုတ်မည် (Whisper / Gemini)", "Transcribe Audio (Whisper / Gemini)"))
+                }
+                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OcrScriptLanguage.entries.forEach { ocrLang ->
+                        OutlinedButton(onClick = { onOcrExtract(ocrLang) }, enabled = !isBusy) {
+                            Text("OCR (${ocrLang.name})")
+                        }
+                    }
+                }
+                OutlinedButton(onClick = onImportSrt, enabled = !isBusy, modifier = Modifier.fillMaxWidth()) {
+                    Text(JiroStrings.pick(lang, "SRT ဖိုင် ရွေးထည့်မည်", "Import .SRT Subtitle File"))
+                }
+            }
+            if (segmentCount > 0) {
+                Button(onClick = onNext, modifier = Modifier.fillMaxWidth()) {
+                    Text(JiroStrings.pick(lang, "Script စစ်/ပြင်မည် ($segmentCount ကြောင်း)", "Review Script ($segmentCount lines)"))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Step3ScriptPanel(
+    lang: String,
+    project: ProjectEntity,
+    segments: List<SegmentEntity>,
+    isBusy: Boolean,
+    onUpdateProject: ((ProjectEntity) -> ProjectEntity) -> Unit,
+    onGenerateScript: () -> Unit,
+    onUpdateSegment: (SegmentEntity) -> Unit,
+    onJumpVideo: (Long) -> Unit,
+    onNext: () -> Unit
+) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (project.mode() != WorkflowMode.DUBBING) {
+                Text(JiroStrings.pick(lang, "ပြောဟန် (Telling Style)", "Telling Style"), fontWeight = FontWeight.SemiBold)
+                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TellingStyleMode.entries.forEach { st ->
+                        FilterChip(
+                            selected = project.tellingStyleId == st.id,
+                            onClick = { onUpdateProject { it.copy(tellingStyleId = st.id) } },
+                            label = { Text(JiroStrings.pick(lang, st.labelMm, st.labelEn)) }
+                        )
+                    }
+                }
+
+                Text(JiroStrings.pick(lang, "အရှည် / Budget", "Recap Length & Budget"), fontWeight = FontWeight.SemiBold)
+                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    RecapBudgetMode.entries.forEach { b ->
+                        FilterChip(
+                            selected = project.budgetModeId == b.id,
+                            onClick = { onUpdateProject { it.copy(budgetModeId = b.id) } },
+                            label = { Text(JiroStrings.pick(lang, b.labelMm, b.labelEn)) }
+                        )
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    NarratorPov.entries.forEach { pov ->
+                        FilterChip(
+                            selected = project.narratorPovId == pov.id,
+                            onClick = { onUpdateProject { it.copy(narratorPovId = pov.id) } },
+                            label = { Text(JiroStrings.pick(lang, pov.labelMm, pov.labelEn)) }
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = project.customStyleNote,
+                    onValueChange = { note -> onUpdateProject { it.copy(customStyleNote = note) } },
+                    label = { Text(JiroStrings.pick(lang, "ကိုယ်ပိုင်မှတ်စု (ဥပမာ: စာကြောင်းတိုတို)", "Custom Style Note")) },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = project.referenceSample,
+                    onValueChange = { ref -> onUpdateProject { it.copy(referenceSample = ref) } },
+                    label = { Text(JiroStrings.pick(lang, "ကြိုက်တဲ့ narration နမူနာ စာပိုဒ် (ပြောဟန်ပဲ ယူမည်)", "Reference Narration Sample")) },
+                    minLines = 2,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(JiroStrings.pick(lang, "ကျား/မ အသံခွဲမည် (Voice Timbre)", "Split Male/Female Voices"))
+                    Switch(
+                        checked = project.dubSplitVoices,
+                        onCheckedChange = { onUpdateProject { p -> p.copy(dubSplitVoices = it) } }
+                    )
+                }
+            }
+
+            Button(onClick = onGenerateScript, enabled = !isBusy, modifier = Modifier.fillMaxWidth()) {
+                Text(JiroStrings.pick(lang, "မြန်မာ Script ရေး / ဘာသာပြန်မည်", "Generate / Translate Burmese Script"))
+            }
+
+            Text(
+                JiroStrings.pick(lang, "စာကြောင်းကို နှိပ်ရင် မူရင်း Video နေရာသို့ ခုန်ပြပါမည် (${segments.size} ကြောင်း)", "Tap any line to jump video preview (${segments.size} lines)"),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            segments.take(40).forEach { seg ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onJumpVideo(seg.startMs) }
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "#${seg.orderIndex + 1} · ${seg.startMs / 1000.0}s - ${seg.endMs / 1000.0}s" +
+                                if (seg.speakerId.isNotBlank()) " · ${seg.speakerId} (${seg.speakerGender})" else "",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        if (seg.originalText.isNotBlank()) {
+                            Text(seg.originalText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        OutlinedTextField(
+                            value = seg.burmeseText,
+                            onValueChange = { txt ->
+                                onUpdateSegment(seg.copy(burmeseText = txt, ttsAudioPath = null, ttsDurationMs = 0L, isSkipped = txt.isBlank()))
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = { Text(JiroStrings.pick(lang, "အလွတ်ထားရင် ကျော်မည်", "Leave empty to skip")) }
+                        )
+                    }
+                }
+            }
+
+            Button(onClick = onNext, modifier = Modifier.fillMaxWidth()) {
+                Text(JiroStrings.pick(lang, "အသံထုတ်ရန် (Step 4) ဆက်သွားမည်", "Continue to Voice (Step 4)"))
+            }
+        }
+    }
+}
+
+@Composable
+private fun Step4VoicePanel(
+    lang: String,
+    project: ProjectEntity,
+    renderConfig: RenderConfigEntity,
+    voices: List<VoiceProfileEntity>,
+    isBusy: Boolean,
+    onUpdateConfig: ((RenderConfigEntity) -> RenderConfigEntity) -> Unit,
+    onSynthesize: () -> Unit,
+    onImportOwnVoice: () -> Unit,
+    onNext: () -> Unit
+) {
+    val activeEngine = TtsEngineType.fromId(renderConfig.ttsEngineId)
+    val effectiveFlow = TtsOrchestrator.resolveEffectiveFlowMode(
+        activeEngine,
+        SynthesisFlowMode.fromId(renderConfig.synthesisFlowModeId)
+    )
+    val filteredVoices = voices.filter { it.engineId == activeEngine.id }
+
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(JiroStrings.pick(lang, "TTS အသံ Engine (4 မျိုး)", "TTS Engine (4 Engines)"), fontWeight = FontWeight.SemiBold)
+            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TtsEngineType.entries.forEach { eng ->
+                    FilterChip(
+                        selected = activeEngine == eng,
+                        onClick = {
+                            val defaultVoice = voices.firstOrNull { it.engineId == eng.id }?.voiceCode.orEmpty()
+                            onUpdateConfig {
+                                it.copy(
+                                    ttsEngineId = eng.id,
+                                    ttsVoiceId = defaultVoice.ifBlank { it.ttsVoiceId },
+                                    synthesisFlowModeId = TtsOrchestrator.resolveEffectiveFlowMode(eng, SynthesisFlowMode.fromId(it.synthesisFlowModeId)).id
+                                )
+                            }
+                        },
+                        label = { Text(eng.label) }
+                    )
+                }
+            }
+
+            // Classic vs Flow toggle (EdgeTTS only for Flow)
+            Text(JiroStrings.pick(lang, "အသံထုတ်ပုံ (Classic vs Flow)", "Synthesis Mode (Classic vs Flow)"), fontWeight = FontWeight.SemiBold)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                SynthesisFlowMode.entries.forEach { fm ->
+                    val enabled = fm == SynthesisFlowMode.CLASSIC || activeEngine == TtsEngineType.EDGE_TTS
+                    FilterChip(
+                        selected = effectiveFlow == fm,
+                        enabled = enabled,
+                        onClick = { onUpdateConfig { it.copy(synthesisFlowModeId = fm.id) } },
+                        label = { Text(JiroStrings.pick(lang, fm.labelMm, fm.labelEn)) }
+                    )
+                }
+            }
+            if (activeEngine != TtsEngineType.EDGE_TTS) {
+                Text(
+                    JiroStrings.pick(lang, "Flow (တစ်ဆက်တည်း) သည် Edge TTS နှင့်သာ အလုပ်လုပ်ပါသည်။", "Flow continuous voice-over requires Edge TTS WordBoundary."),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            if (filteredVoices.isNotEmpty()) {
+                Text(JiroStrings.pick(lang, "အသံ ရွေးပါ", "Select Voice"), fontWeight = FontWeight.SemiBold)
+                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    filteredVoices.forEach { v ->
+                        FilterChip(
+                            selected = renderConfig.ttsVoiceId == v.voiceCode,
+                            onClick = { onUpdateConfig { it.copy(ttsVoiceId = v.voiceCode) } },
+                            label = { Text(v.displayName) }
+                        )
+                    }
+                }
+            }
+
+            Text("${JiroStrings.pick(lang, "အသံမြန်နှုန်း (Rate)", "Rate")}: ${renderConfig.ttsRatePercent}%")
+            Slider(
+                value = renderConfig.ttsRatePercent.toFloat(),
+                onValueChange = { r -> onUpdateConfig { it.copy(ttsRatePercent = r.roundToInt()) } },
+                valueRange = -25f..35f
+            )
+
+            if (project.mode() == WorkflowMode.DUBBING) {
+                Text(JiroStrings.pick(lang, "Dubbing မူရင်းအသံ Mix", "Dubbing Audio Mix"), fontWeight = FontWeight.SemiBold)
+                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    DubAudioMixMode.entries.forEach { m ->
+                        FilterChip(
+                            selected = renderConfig.dubMixModeId == m.id,
+                            onClick = { onUpdateConfig { it.copy(dubMixModeId = m.id) } },
+                            label = { Text(JiroStrings.pick(lang, m.labelMm, m.labelEn)) }
+                        )
+                    }
+                }
+            }
+
+            Button(onClick = onSynthesize, enabled = !isBusy, modifier = Modifier.fillMaxWidth()) {
+                Text(JiroStrings.pick(lang, "TTS အသံ ထုတ်မည်", "Generate TTS Voiceover"))
+            }
+
+            OutlinedButton(onClick = onImportOwnVoice, enabled = !isBusy, modifier = Modifier.fillMaxWidth()) {
+                Text(JiroStrings.pick(lang, "ကိုယ်ပိုင်အသံ (MP3/WAV) + Smart Split သုံးမည်", "Import Own Voice + Smart Split"))
+            }
+
+            Button(onClick = onNext, modifier = Modifier.fillMaxWidth()) {
+                Text(JiroStrings.pick(lang, "Delogo / Crop / Render (Step 5) သွားမည်", "Continue to Visual & Render (Step 5)"))
+            }
+        }
+    }
+}

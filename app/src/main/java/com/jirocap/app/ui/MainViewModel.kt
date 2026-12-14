@@ -1,0 +1,315 @@
+package com.jirocap.app.ui
+
+import android.app.Application
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.jirocap.app.JiroCapApp
+import com.jirocap.app.data.local.DelogoBox
+import com.jirocap.app.data.local.ProjectEntity
+import com.jirocap.app.data.local.RenderConfigEntity
+import com.jirocap.app.data.local.SegmentEntity
+import com.jirocap.app.data.local.VoiceProfileEntity
+import com.jirocap.app.data.local.WorkflowMode
+import com.jirocap.app.data.settings.AppSettings
+import com.jirocap.app.engine.ai.OcrScriptLanguage
+import com.jirocap.app.engine.tts.NaraTtsClient
+import com.jirocap.app.util.DiagnosticsLogger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+    private val app = application as JiroCapApp
+    private val db = app.database
+    private val settingsStore = app.settingsStore
+    val orchestrator = app.orchestrator
+
+    val settings: StateFlow<AppSettings> = settingsStore.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
+
+    val projects: StateFlow<List<ProjectEntity>> = db.projectDao().observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val voiceProfiles: StateFlow<List<VoiceProfileEntity>> = db.voiceProfileDao().observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _selectedProjectId = MutableStateFlow<String?>(null)
+    val selectedProjectId: StateFlow<String?> = _selectedProjectId.asStateFlow()
+
+    val activeProject: StateFlow<ProjectEntity?> = _selectedProjectId.flatMapLatest { id ->
+        if (id == null) flowOf(null) else db.projectDao().observeById(id)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val activeSegments: StateFlow<List<SegmentEntity>> = _selectedProjectId.flatMapLatest { id ->
+        if (id == null) flowOf(emptyList()) else db.segmentDao().observeByProject(id)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activeRenderConfig: StateFlow<RenderConfigEntity?> = _selectedProjectId.flatMapLatest { id ->
+        if (id == null) flowOf(null) else db.renderConfigDao().observeByProject(id)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    private val _activeTab = MutableStateFlow(0)
+    val activeTab: StateFlow<Int> = _activeTab.asStateFlow()
+
+    private val _previewSeekMs = MutableStateFlow<Long?>(null)
+    val previewSeekMs: StateFlow<Long?> = _previewSeekMs.asStateFlow()
+
+    private val _statusBanner = MutableStateFlow<String?>(null)
+    val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+
+    fun selectTab(index: Int) {
+        _activeTab.value = index.coerceIn(0, 3)
+    }
+
+    fun openProject(projectId: String) {
+        _selectedProjectId.value = projectId
+        _activeTab.value = 1
+    }
+
+    fun clearBanner() {
+        _statusBanner.value = null
+    }
+
+    fun seekPreviewTo(ms: Long) {
+        _previewSeekMs.value = ms.coerceAtLeast(0L)
+    }
+
+    fun consumePreviewSeek() {
+        _previewSeekMs.value = null
+    }
+
+    fun createProjectFromUri(mode: WorkflowMode, uri: Uri, displayName: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val id = UUID.randomUUID().toString()
+                val dir = File(app.filesDir, "projects/$id").apply { mkdirs() }
+                val dest = File(dir, "source.mp4")
+                app.contentResolver.openInputStream(uri)?.use { inp ->
+                    dest.outputStream().use { out -> inp.copyTo(out) }
+                } ?: error("Cannot read selected video file")
+
+                val retriever = MediaMetadataRetriever()
+                var dur = 0L
+                var w = 1280
+                var h = 720
+                try {
+                    retriever.setDataSource(dest.absolutePath)
+                    dur = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                    w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 1280
+                    h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 720
+                } finally {
+                    runCatching { retriever.release() }
+                }
+
+                val snap = settingsStore.getSnapshot()
+                val cleanTitle = displayName.substringBeforeLast(".").ifBlank { "JiroCap_${id.take(5)}" }
+                val project = ProjectEntity(
+                    id = id,
+                    title = cleanTitle,
+                    workflowMode = mode.id,
+                    sourceVideoPath = dest.absolutePath,
+                    sourceDurationMs = dur,
+                    sourceWidth = w,
+                    sourceHeight = h,
+                    currentStep = 1
+                )
+                val renderCfg = RenderConfigEntity(
+                    projectId = id,
+                    ttsEngineId = snap.defaultTtsEngine,
+                    fairUseKeepPercent = snap.defaultFairUseKeepPercent,
+                    exportResolutionId = snap.defaultExportResolution
+                )
+                db.projectDao().upsert(project)
+                db.renderConfigDao().upsert(renderCfg)
+                _selectedProjectId.value = id
+                _activeTab.value = 1
+                DiagnosticsLogger.success("Import", "Loaded $cleanTitle (${dur / 1000}s, ${w}x$h)")
+            } catch (t: Throwable) {
+                _statusBanner.value = "Video import failed: ${t.message}"
+                DiagnosticsLogger.error("Import", "Video import failed", t)
+            }
+        }
+    }
+
+    fun deleteProject(projectId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (_selectedProjectId.value == projectId) _selectedProjectId.value = null
+            db.projectDao().deleteById(projectId)
+            File(app.filesDir, "projects/$projectId").deleteRecursively()
+        }
+    }
+
+    fun updateActiveProject(transform: (ProjectEntity) -> ProjectEntity) {
+        val current = activeProject.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            db.projectDao().update(transform(current).copy(updatedAtMs = System.currentTimeMillis()))
+        }
+    }
+
+    fun updateActiveRenderConfig(transform: (RenderConfigEntity) -> RenderConfigEntity) {
+        val id = _selectedProjectId.value ?: return
+        val current = activeRenderConfig.value ?: RenderConfigEntity(id)
+        viewModelScope.launch(Dispatchers.IO) {
+            db.renderConfigDao().upsert(transform(current))
+        }
+    }
+
+    fun updateSegment(segment: SegmentEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            // Invalidate cached TTS for this segment if Burmese text changed
+            db.segmentDao().upsert(segment)
+        }
+    }
+
+    fun addDelogoBox() {
+        updateActiveRenderConfig { cfg ->
+            val list = cfg.toDelogoBoxes().toMutableList()
+            if (list.size < 4) {
+                val offset = list.size * 0.06f
+                list += DelogoBox(
+                    x = (0.08f + offset).coerceAtMost(0.65f),
+                    y = (0.08f + offset).coerceAtMost(0.75f),
+                    w = 0.28f,
+                    h = 0.12f
+                )
+            }
+            cfg.copy(delogoBoxesJson = RenderConfigEntity.encodeDelogoBoxes(list))
+        }
+    }
+
+    fun updateDelogoBoxes(boxes: List<DelogoBox>) {
+        updateActiveRenderConfig { cfg ->
+            cfg.copy(delogoBoxesJson = RenderConfigEntity.encodeDelogoBoxes(boxes))
+        }
+    }
+
+    fun importSrtUri(uri: Uri) {
+        val pid = _selectedProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val text = app.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            if (text.isNotBlank()) {
+                orchestrator.importSrt(pid, text)
+                _statusBanner.value = "SRT imported"
+            }
+        }
+    }
+
+    fun importOwnVoiceAudioUri(uri: Uri) {
+        val pid = _selectedProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val dir = File(app.filesDir, "projects/$pid").apply { mkdirs() }
+            val dest = File(dir, "imported_own_voice.audio")
+            app.contentResolver.openInputStream(uri)?.use { inp -> dest.outputStream().use { out -> inp.copyTo(out) } }
+            orchestrator.runOwnVoiceSmartSplit(pid, dest)
+        }
+    }
+
+    fun importBgmUri(uri: Uri) {
+        val pid = _selectedProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val dir = File(app.filesDir, "projects/$pid").apply { mkdirs() }
+            val dest = File(dir, "bgm.audio")
+            app.contentResolver.openInputStream(uri)?.use { inp -> dest.outputStream().use { out -> inp.copyTo(out) } }
+            updateActiveProject { it.copy(bgmAudioPath = dest.absolutePath) }
+            _statusBanner.value = "BGM loaded"
+        }
+    }
+
+    fun importCustomFontUri(uri: Uri, forTitle: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val dir = File(app.filesDir, "custom_fonts").apply { mkdirs() }
+            val dest = File(dir, "font_${System.currentTimeMillis()}.ttf")
+            app.contentResolver.openInputStream(uri)?.use { inp -> dest.outputStream().use { out -> inp.copyTo(out) } }
+            updateActiveRenderConfig { cfg ->
+                if (forTitle) {
+                    val t = cfg.toTitleConfig().copy(customFontPath = dest.absolutePath)
+                    cfg.copy(titleConfigJson = RenderConfigEntity.encodeTitleConfig(t))
+                } else {
+                    cfg.copy(subtitleCustomFontPath = dest.absolutePath)
+                }
+            }
+            _statusBanner.value = "Custom font loaded"
+        }
+    }
+
+    fun importVoxCpmReferenceUri(profileId: String, uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val dir = File(app.filesDir, "voxcpm_refs").apply { mkdirs() }
+            val dest = File(dir, "ref_${profileId}.wav")
+            app.contentResolver.openInputStream(uri)?.use { inp -> dest.outputStream().use { out -> inp.copyTo(out) } }
+            val profile = db.voiceProfileDao().getAll().firstOrNull { it.id == profileId } ?: return@launch
+            db.voiceProfileDao().upsert(profile.copy(referenceAudioPath = dest.absolutePath))
+            _statusBanner.value = "VoxCPM2 reference audio saved"
+        }
+    }
+
+    fun downloadNaraVoicePack(voiceKey: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                _statusBanner.value = "Downloading Nara Offline pack..."
+                val client = NaraTtsClient(app)
+                client.ensureModelDownloaded(voiceKey) { pct, msg ->
+                    _statusBanner.value = "$msg ($pct%)"
+                }
+                val current = db.voiceProfileDao().getAll().firstOrNull { it.voiceCode == voiceKey }
+                if (current != null) db.voiceProfileDao().upsert(current.copy(isDownloaded = true))
+                _statusBanner.value = "Nara Offline ready"
+            } catch (t: Throwable) {
+                _statusBanner.value = "Nara download error: ${t.message}"
+            }
+        }
+    }
+
+    fun runExtract(useOcr: Boolean, lang: OcrScriptLanguage = OcrScriptLanguage.CHINESE) {
+        val pid = _selectedProjectId.value ?: return
+        viewModelScope.launch { orchestrator.runExtractAudioOrOcr(pid, useOcr, lang) }
+    }
+
+    fun runScript(forceReanalyze: Boolean = false) {
+        val pid = _selectedProjectId.value ?: return
+        viewModelScope.launch { orchestrator.runScriptGeneration(pid, forceReanalyze) }
+    }
+
+    fun runVoice() {
+        val pid = _selectedProjectId.value ?: return
+        viewModelScope.launch { orchestrator.runVoiceSynthesis(pid) }
+    }
+
+    fun runRender() {
+        val pid = _selectedProjectId.value ?: return
+        viewModelScope.launch { orchestrator.runRenderAndExport(pid, saveToGallery = true) }
+    }
+
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        viewModelScope.launch(Dispatchers.IO) { settingsStore.update(transform) }
+    }
+
+    fun clearRenderCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            var freedBytes = 0L
+            File(app.filesDir, "projects").listFiles()?.forEach { dir ->
+                val work = File(dir, "render_work")
+                if (work.exists()) {
+                    freedBytes += work.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                    work.deleteRecursively()
+                }
+            }
+            withContext(Dispatchers.Main) {
+                _statusBanner.value = "Cleared ${freedBytes / (1024 * 1024)} MB render cache"
+            }
+        }
+    }
+}

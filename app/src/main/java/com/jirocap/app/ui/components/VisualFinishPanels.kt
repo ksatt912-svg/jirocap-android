@@ -1,0 +1,508 @@
+package com.jirocap.app.ui.components
+
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.jirocap.app.data.local.AspectRatioMode
+import com.jirocap.app.data.local.DelogoBox
+import com.jirocap.app.data.local.DelogoMode
+import com.jirocap.app.data.local.ExportResolution
+import com.jirocap.app.data.local.FrameStyleMode
+import com.jirocap.app.data.local.RenderConfigEntity
+import com.jirocap.app.data.local.ScaleFitMode
+import com.jirocap.app.data.local.WorkflowMode
+import com.jirocap.app.ui.i18n.JiroStrings
+import kotlin.math.roundToInt
+
+/**
+ * Step 5 Visual Finishing & Export Panels:
+ * Delogo (Multi-box GPU), Ratio Crop, Frame/Border, Title & Episode Tag, Subtitle & Custom Font, Fair Use & Export.
+ */
+@Composable
+fun VisualFinishPanels(
+    lang: String,
+    mode: WorkflowMode,
+    renderConfig: RenderConfigEntity,
+    selectedBoxId: String?,
+    onSelectBox: (String) -> Unit,
+    onAddDelogoBox: () -> Unit,
+    onUpdateBoxes: (List<DelogoBox>) -> Unit,
+    onUpdateConfig: ((RenderConfigEntity) -> RenderConfigEntity) -> Unit,
+    onPickCustomFont: (forTitle: Boolean) -> Unit,
+    onRenderExport: () -> Unit,
+    isRendering: Boolean
+) {
+    var activeSubTab by remember { mutableIntStateOf(0) }
+    val subTabs = listOf(
+        JiroStrings.pick(lang, "Delogo / Blur", "Delogo"),
+        JiroStrings.pick(lang, "Ratio / Crop", "Ratio Crop"),
+        JiroStrings.pick(lang, "ဘောင် (Frame)", "Frame"),
+        JiroStrings.pick(lang, "ခေါင်းစဉ် (Title)", "Title"),
+        JiroStrings.pick(lang, "စာတန်း (Sub)", "Subtitle"),
+        JiroStrings.pick(lang, "Fair Use & Export", "Fair Use")
+    )
+
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            subTabs.forEachIndexed { idx, label ->
+                FilterChip(
+                    selected = activeSubTab == idx,
+                    onClick = { activeSubTab = idx },
+                    label = { Text(label) }
+                )
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                when (activeSubTab) {
+                    0 -> DelogoPanel(lang, renderConfig, selectedBoxId, onSelectBox, onAddDelogoBox, onUpdateBoxes)
+                    1 -> RatioCropPanel(lang, renderConfig, onUpdateConfig)
+                    2 -> FrameBorderPanel(lang, renderConfig, onUpdateConfig)
+                    3 -> TitleBannerPanel(lang, renderConfig, onUpdateConfig) { onPickCustomFont(true) }
+                    4 -> SubtitleStylePanel(lang, renderConfig, onUpdateConfig) { onPickCustomFont(false) }
+                    5 -> FairUseExportPanel(lang, mode, renderConfig, onUpdateConfig)
+                }
+            }
+        }
+
+        Button(
+            onClick = onRenderExport,
+            enabled = !isRendering,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp)
+        ) {
+            Text(
+                text = JiroStrings.pick(
+                    lang,
+                    if (isRendering) "GPU Render လုပ်နေသည်..." else "GPU Video ထုတ်ပြီး Gallery သိမ်းမည်",
+                    if (isRendering) "Rendering on GPU..." else "Render & Save to Gallery"
+                ),
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+
+@Composable
+private fun DelogoPanel(
+    lang: String,
+    cfg: RenderConfigEntity,
+    selectedBoxId: String?,
+    onSelectBox: (String) -> Unit,
+    onAddBox: () -> Unit,
+    onUpdateBoxes: (List<DelogoBox>) -> Unit
+) {
+    val boxes = remember(cfg.delogoBoxesJson) { cfg.toDelogoBoxes() }
+    val activeBox = boxes.firstOrNull { it.id == selectedBoxId } ?: boxes.firstOrNull()
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            JiroStrings.pick(lang, "GPU Delogo / Blur Boxes (${boxes.size}/4)", "GPU Delogo Boxes (${boxes.size}/4)"),
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold
+        )
+        OutlinedButton(onClick = onAddBox, enabled = boxes.size < 4) {
+            Text(JiroStrings.pick(lang, "+ Box ထည့်", "+ Add Box"))
+        }
+    }
+
+    if (boxes.isEmpty()) {
+        Text(
+            JiroStrings.pick(
+                lang,
+                "Logo/စာတန်း ဖျောက်ချင်ရင် + Box ထည့် နှိပ်ပြီး Preview ပေါ်မှာ လက်နဲ့ဆွဲချိန်ပါ။",
+                "Tap + Add Box, then drag and resize directly on the preview."
+            ),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    } else {
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            boxes.forEachIndexed { idx, b ->
+                FilterChip(
+                    selected = b.id == activeBox?.id,
+                    onClick = { onSelectBox(b.id) },
+                    label = { Text("Box ${idx + 1} (${b.mode.id})") }
+                )
+            }
+        }
+
+        if (activeBox != null) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                DelogoMode.entries.forEach { m ->
+                    FilterChip(
+                        selected = activeBox.mode == m,
+                        onClick = {
+                            onUpdateBoxes(boxes.map { if (it.id == activeBox.id) it.copy(mode = m) else it })
+                        },
+                        label = { Text(JiroStrings.pick(lang, m.labelMm, m.labelEn)) }
+                    )
+                }
+            }
+
+            Text("${JiroStrings.pick(lang, "အား (Strength)", "Strength")}: ${(activeBox.strength * 100).roundToInt()}%")
+            Slider(
+                value = activeBox.strength,
+                onValueChange = { v ->
+                    onUpdateBoxes(boxes.map { if (it.id == activeBox.id) it.copy(strength = v) else it })
+                },
+                valueRange = 0.1f..1.0f
+            )
+
+            Text("${JiroStrings.pick(lang, "အနားသားချော (Feather)", "Edge Feather")}: ${(activeBox.feather * 100).roundToInt()}%")
+            Slider(
+                value = activeBox.feather,
+                onValueChange = { v ->
+                    onUpdateBoxes(boxes.map { if (it.id == activeBox.id) it.copy(feather = v) else it })
+                },
+                valueRange = 0.0f..0.35f
+            )
+        }
+    }
+}
+
+@Composable
+private fun RatioCropPanel(
+    lang: String,
+    cfg: RenderConfigEntity,
+    onUpdateConfig: ((RenderConfigEntity) -> RenderConfigEntity) -> Unit
+) {
+    Text(JiroStrings.pick(lang, "Output Aspect Ratio", "Output Aspect Ratio"), fontWeight = FontWeight.SemiBold)
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        AspectRatioMode.entries.forEach { r ->
+            FilterChip(
+                selected = cfg.aspectRatioId == r.id,
+                onClick = { onUpdateConfig { it.copy(aspectRatioId = r.id) } },
+                label = { Text(r.label) }
+            )
+        }
+    }
+
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        ScaleFitMode.entries.forEach { s ->
+            FilterChip(
+                selected = cfg.scaleFitModeId == s.id,
+                onClick = { onUpdateConfig { it.copy(scaleFitModeId = s.id) } },
+                label = { Text(JiroStrings.pick(lang, s.labelMm, s.labelEn)) }
+            )
+        }
+    }
+
+    Text("Zoom: ${String.format("%.2f", cfg.zoom)}x")
+    Slider(
+        value = cfg.zoom,
+        onValueChange = { z -> onUpdateConfig { it.copy(zoom = z) } },
+        valueRange = 0.7f..2.5f
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(JiroStrings.pick(lang, "Mirror (ရုပ်ပဲ လှန်မည် · စာတန်းမလှန်)", "Mirror Video Only (Keep Text Normal)"))
+        Switch(
+            checked = cfg.mirrorVideoOnly,
+            onCheckedChange = { checked -> onUpdateConfig { it.copy(mirrorVideoOnly = checked) } }
+        )
+    }
+
+    OutlinedButton(onClick = {
+        onUpdateConfig { it.copy(zoom = 1f, panX = 0f, panY = 0f, cropLeft = 0f, cropTop = 0f, cropRight = 1f, cropBottom = 1f) }
+    }) {
+        Text(JiroStrings.pick(lang, "Crop / Zoom ပြန် reset မည်", "Reset Crop & Zoom"))
+    }
+}
+
+@Composable
+private fun FrameBorderPanel(
+    lang: String,
+    cfg: RenderConfigEntity,
+    onUpdateConfig: ((RenderConfigEntity) -> RenderConfigEntity) -> Unit
+) {
+    Text(JiroStrings.pick(lang, "ဘောင်ဒီဇိုင်း (Frame / Border)", "Frame & Border Style"), fontWeight = FontWeight.SemiBold)
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        FrameStyleMode.entries.forEach { f ->
+            FilterChip(
+                selected = cfg.frameStyleId == f.id,
+                onClick = { onUpdateConfig { it.copy(frameStyleId = f.id) } },
+                label = { Text(f.label) }
+            )
+        }
+    }
+    Text("${JiroStrings.pick(lang, "ဘောင်အထူ", "Border Thickness")}: ${cfg.frameBorderThicknessPx} px")
+    Slider(
+        value = cfg.frameBorderThicknessPx.toFloat(),
+        onValueChange = { v -> onUpdateConfig { it.copy(frameBorderThicknessPx = v.roundToInt()) } },
+        valueRange = 4f..36f
+    )
+    Text("${JiroStrings.pick(lang, "ထောင့်ဝိုင်း (Corner Radius)", "Corner Radius")}: ${cfg.frameCornerRadiusPx} px")
+    Slider(
+        value = cfg.frameCornerRadiusPx.toFloat(),
+        onValueChange = { v -> onUpdateConfig { it.copy(frameCornerRadiusPx = v.roundToInt()) } },
+        valueRange = 0f..56f
+    )
+}
+
+@Composable
+private fun TitleBannerPanel(
+    lang: String,
+    cfg: RenderConfigEntity,
+    onUpdateConfig: ((RenderConfigEntity) -> RenderConfigEntity) -> Unit,
+    onPickCustomFont: () -> Unit
+) {
+    val t = remember(cfg.titleConfigJson) { cfg.toTitleConfig() }
+    fun save(next: com.jirocap.app.data.local.TitleOverlayConfig) {
+        onUpdateConfig { it.copy(titleConfigJson = RenderConfigEntity.encodeTitleConfig(next)) }
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(JiroStrings.pick(lang, "Title ခေါင်းစဉ် ထည့်မည်", "Enable Title Banner"), fontWeight = FontWeight.SemiBold)
+        Switch(checked = t.enabled, onCheckedChange = { save(t.copy(enabled = it)) })
+    }
+
+    OutlinedTextField(
+        value = t.text,
+        onValueChange = { save(t.copy(text = it)) },
+        label = { Text(JiroStrings.pick(lang, "Title စာသား (မြန်မာ/English)", "Title Text")) },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth()
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(JiroStrings.pick(lang, "အပိုင်းနံပါတ် Tag ({mm})", "Episode Tag ({mm})"))
+        Switch(checked = t.showEpisodeTag, onCheckedChange = { save(t.copy(showEpisodeTag = it)) })
+    }
+
+    if (t.showEpisodeTag) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = t.episodeTagTemplate,
+                onValueChange = { save(t.copy(episodeTagTemplate = it)) },
+                label = { Text("Template ({mm}, {n})") },
+                singleLine = true,
+                modifier = Modifier.weight(1.4f)
+            )
+            OutlinedTextField(
+                value = t.episodeNumber.toString(),
+                onValueChange = { v -> v.toIntOrNull()?.let { save(t.copy(episodeNumber = it.coerceIn(1, 999))) } },
+                label = { Text("Ep #") },
+                singleLine = true,
+                modifier = Modifier.weight(0.6f)
+            )
+        }
+    }
+
+    Text("${JiroStrings.pick(lang, "စာလုံးအရွယ်", "Font Size")}: ${t.fontSizeSp.roundToInt()} sp")
+    Slider(value = t.fontSizeSp, onValueChange = { save(t.copy(fontSizeSp = it)) }, valueRange = 16f..48f)
+
+    Text("${JiroStrings.pick(lang, "နောက်ခံ Box မြင်သာမှု", "Background Opacity")}: ${(t.bgOpacity * 100).roundToInt()}%")
+    Slider(value = t.bgOpacity, onValueChange = { save(t.copy(bgOpacity = it)) }, valueRange = 0f..1f)
+
+    OutlinedButton(onClick = onPickCustomFont) {
+        Text(JiroStrings.pick(lang, "ကိုယ်ပိုင် Font (.ttf/.otf) ရွေးမည်", "Import Custom Font (.ttf/.otf)"))
+    }
+}
+
+@Composable
+private fun SubtitleStylePanel(
+    lang: String,
+    cfg: RenderConfigEntity,
+    onUpdateConfig: ((RenderConfigEntity) -> RenderConfigEntity) -> Unit,
+    onPickCustomFont: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(JiroStrings.pick(lang, "မြန်မာစာတန်း Burn ထည့်မည်", "Burn Burmese Subtitles"), fontWeight = FontWeight.SemiBold)
+        Switch(checked = cfg.subtitleEnabled, onCheckedChange = { onUpdateConfig { c -> c.copy(subtitleEnabled = it) } })
+    }
+
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        listOf("Padauk-Bold.ttf" to "Padauk Bold", "MyanmarSansPro-Regular.ttf" to "Myanmar Sans").forEach { (asset, label) ->
+            FilterChip(
+                selected = cfg.subtitleFontName == asset && cfg.subtitleCustomFontPath == null,
+                onClick = { onUpdateConfig { it.copy(subtitleFontName = asset, subtitleCustomFontPath = null) } },
+                label = { Text(label) }
+            )
+        }
+    }
+
+    OutlinedButton(onClick = onPickCustomFont) {
+        Text(JiroStrings.pick(lang, "ကိုယ်ပိုင် Font (.ttf/.otf) ထည့်မည်", "Import Custom Subtitle Font"))
+    }
+
+    Text("${JiroStrings.pick(lang, "စာတန်းအရွယ်", "Subtitle Size")}: ${cfg.subtitleFontSizeSp.roundToInt()} sp")
+    Slider(
+        value = cfg.subtitleFontSizeSp,
+        onValueChange = { v -> onUpdateConfig { it.copy(subtitleFontSizeSp = v) } },
+        valueRange = 14f..36f
+    )
+
+    Text("${JiroStrings.pick(lang, "နောက်ခံ Box Opacity", "Box Opacity")}: ${(cfg.subtitleBoxOpacity * 100).roundToInt()}%")
+    Slider(
+        value = cfg.subtitleBoxOpacity,
+        onValueChange = { v -> onUpdateConfig { it.copy(subtitleBoxOpacity = v) } },
+        valueRange = 0f..1f
+    )
+}
+
+@Composable
+private fun FairUseExportPanel(
+    lang: String,
+    mode: WorkflowMode,
+    cfg: RenderConfigEntity,
+    onUpdateConfig: ((RenderConfigEntity) -> RenderConfigEntity) -> Unit
+) {
+    if (mode != WorkflowMode.DUBBING) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(JiroStrings.pick(lang, "Fair Use (1.5s pieces · N%)", "Fair Use (1.5s pieces · N%)"), fontWeight = FontWeight.SemiBold)
+            Switch(checked = cfg.fairUseEnabled, onCheckedChange = { onUpdateConfig { c -> c.copy(fairUseEnabled = it) } })
+        }
+
+        if (cfg.fairUseEnabled) {
+            Text("${JiroStrings.pick(lang, "Fair Use Keep % (ပုံမှန် 55%)", "Keep Source % (Default 55%)")}: ${cfg.fairUseKeepPercent}%")
+            Slider(
+                value = cfg.fairUseKeepPercent.toFloat(),
+                onValueChange = { v -> onUpdateConfig { it.copy(fairUseKeepPercent = v.roundToInt()) } },
+                valueRange = 25f..100f
+            )
+            if (cfg.fairUseKeepPercent > 65) {
+                Text(
+                    text = JiroStrings.pick(
+                        lang,
+                        "သတိ: 65% ထက်များရင် ရုပ်ရပ်ထားတာ များနိုင်ပါသည်။",
+                        "Warning: Above 65% may increase frozen frames."
+                    ),
+                    color = MaterialTheme.colorScheme.secondary,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(JiroStrings.pick(lang, "Auto Freeze (Default OFF)", "Auto Freeze (Default OFF)"))
+                Text(
+                    JiroStrings.pick(
+                        lang,
+                        "ပိတ်ထားရင် exact slow-mo; ဖွင့်ရင် 1.35x slow + freezedetect ငြိမ်နေရာ zoom",
+                        "OFF = exact slow-mo; ON = 1.35x cap + freezedetect still-spot zoom"
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(checked = cfg.autoFreezeEnabled, onCheckedChange = { onUpdateConfig { c -> c.copy(autoFreezeEnabled = it) } })
+        }
+    } else {
+        Text(
+            JiroStrings.pick(
+                lang,
+                "Dubbing mode မှာ မူရင်းဗီဒီယို timeline ကို 1:1 ထိန်းထားပြီး အသံကို duration-fit (<=1.25x) ညှိပေးပါမည်။",
+                "Dubbing keeps source video locked 1:1 with bounded <=1.25x dialogue duration-fit."
+            ),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+
+    Spacer(Modifier.height(4.dp))
+    Text(JiroStrings.pick(lang, "Export Resolution (24 fps)", "Export Resolution (24 fps)"), fontWeight = FontWeight.SemiBold)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        ExportResolution.entries.forEach { res ->
+            FilterChip(
+                selected = cfg.exportResolutionId == res.id,
+                onClick = { onUpdateConfig { it.copy(exportResolutionId = res.id) } },
+                label = { Text(res.label) }
+            )
+        }
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(JiroStrings.pick(lang, "အသံ -18 LUFS ညှိမည် (Loudnorm)", "Normalize Audio (-18 LUFS)"))
+        Switch(
+            checked = cfg.normalizeMinus18Lufs,
+            onCheckedChange = { onUpdateConfig { c -> c.copy(normalizeMinus18Lufs = it) } }
+        )
+    }
+}
