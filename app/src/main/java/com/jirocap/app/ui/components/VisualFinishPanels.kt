@@ -1,18 +1,28 @@
 package com.jirocap.app.ui.components
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -26,6 +36,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.jirocap.app.data.local.AspectRatioMode
@@ -411,6 +427,26 @@ private fun SubtitleStylePanel(
     onUpdateConfig: ((RenderConfigEntity) -> RenderConfigEntity) -> Unit,
     onPickCustomFont: () -> Unit
 ) {
+    val textColorSwatches = listOf(
+        0xFFFFFFFFL to JiroStrings.pick(lang, "အဖြူ", "White"),
+        0xFFFDE047L to JiroStrings.pick(lang, "အဝါ", "Yellow"),
+        0xFFFBBF24L to JiroStrings.pick(lang, "ရွှေရောင်", "Gold"),
+        0xFF38BDF8L to JiroStrings.pick(lang, "မိုးပြာ", "Cyan"),
+        0xFF4ADE80L to JiroStrings.pick(lang, "အစိမ်း", "Mint"),
+        0xFFFB7185L to JiroStrings.pick(lang, "ပန်းရောင်", "Coral")
+    )
+    val outlineColorSwatches = listOf(
+        0xFF000000L to JiroStrings.pick(lang, "အမည်း", "Black"),
+        0xFF0A1020L to JiroStrings.pick(lang, "နက်ပြာ", "Navy"),
+        0xFF7F1D1DL to JiroStrings.pick(lang, "အနီရင့်", "Crimson"),
+        0x00000000L to JiroStrings.pick(lang, "မထည့်", "None")
+    )
+    val boxColorSwatches = listOf(
+        0xFF0A1020L to JiroStrings.pick(lang, "နက်ပြာ", "Midnight"),
+        0xFF000000L to JiroStrings.pick(lang, "အမည်း", "Black"),
+        0xFF1E293BL to JiroStrings.pick(lang, "မီးခိုးရင့်", "Slate")
+    )
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -419,6 +455,16 @@ private fun SubtitleStylePanel(
         Text(JiroStrings.pick(lang, "မြန်မာစာတန်း Burn ထည့်မည်", "Burn Burmese Subtitles"), fontWeight = FontWeight.SemiBold)
         Switch(checked = cfg.subtitleEnabled, onCheckedChange = { onUpdateConfig { c -> c.copy(subtitleEnabled = it) } })
     }
+
+    Text(
+        text = JiroStrings.pick(
+            lang,
+            "အများဆုံး 2 Line အလိုအလျောက်ခွဲပြီး TTS အသံနှင့် ကိုက်ညီစွာ ထုတ်ပေးမည် (16:9 / 9:16 Auto-Fit)",
+            "Auto-splits to max 2 lines synced to TTS audio with responsive 16:9 & 9:16 fit."
+        ),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
 
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         listOf("Padauk-Bold.ttf" to "Padauk Bold", "MyanmarSansPro-Regular.ttf" to "Myanmar Sans").forEach { (asset, label) ->
@@ -434,19 +480,145 @@ private fun SubtitleStylePanel(
         Text(JiroStrings.pick(lang, "ကိုယ်ပိုင် Font (.ttf/.otf) ထည့်မည်", "Import Custom Subtitle Font"))
     }
 
-    Text("${JiroStrings.pick(lang, "စာတန်းအရွယ်", "Subtitle Size")}: ${cfg.subtitleFontSizeSp.roundToInt()} sp")
-    Slider(
-        value = cfg.subtitleFontSizeSp,
-        onValueChange = { v -> onUpdateConfig { it.copy(subtitleFontSizeSp = v) } },
-        valueRange = 14f..36f
+    Text(
+        text = JiroStrings.pick(lang, "စာသားအရောင် (Text Color)", "Text Color"),
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.SemiBold
+    )
+    SubtitleColorSwatchRow(
+        swatches = textColorSwatches,
+        selectedHex = cfg.subtitleTextColorHex,
+        onSelect = { hex -> onUpdateConfig { it.copy(subtitleTextColorHex = hex) } }
     )
 
-    Text("${JiroStrings.pick(lang, "နောက်ခံ Box Opacity", "Box Opacity")}: ${(cfg.subtitleBoxOpacity * 100).roundToInt()}%")
-    Slider(
-        value = cfg.subtitleBoxOpacity,
-        onValueChange = { v -> onUpdateConfig { it.copy(subtitleBoxOpacity = v) } },
-        valueRange = 0f..1f
+    Text(
+        text = JiroStrings.pick(lang, "စာလုံးအနားသတ် (Outline Color)", "Outline Color"),
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.SemiBold
     )
+    SubtitleColorSwatchRow(
+        swatches = outlineColorSwatches,
+        selectedHex = cfg.subtitleOutlineColorHex,
+        onSelect = { hex -> onUpdateConfig { it.copy(subtitleOutlineColorHex = hex) } }
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(JiroStrings.pick(lang, "နောက်ခံ Box ထည့်မည်", "Background Box"), fontWeight = FontWeight.SemiBold)
+        Switch(checked = cfg.subtitleBoxEnabled, onCheckedChange = { onUpdateConfig { c -> c.copy(subtitleBoxEnabled = it) } })
+    }
+
+    if (cfg.subtitleBoxEnabled) {
+        SubtitleColorSwatchRow(
+            swatches = boxColorSwatches,
+            selectedHex = cfg.subtitleBoxColorHex,
+            onSelect = { hex -> onUpdateConfig { it.copy(subtitleBoxColorHex = hex) } }
+        )
+        Text("${JiroStrings.pick(lang, "နောက်ခံ Box Opacity", "Box Opacity")}: ${(cfg.subtitleBoxOpacity * 100).roundToInt()}%")
+        Slider(
+            value = cfg.subtitleBoxOpacity,
+            onValueChange = { v -> onUpdateConfig { it.copy(subtitleBoxOpacity = v) } },
+            valueRange = 0f..1f
+        )
+    }
+
+    Text("${JiroStrings.pick(lang, "စာတန်းအရွယ်", "Subtitle Size")}: ${cfg.subtitleFontSizeSp.roundToInt()} sp")
+    Slider(
+        value = cfg.subtitleFontSizeSp.coerceIn(14f, 30f),
+        onValueChange = { v -> onUpdateConfig { it.copy(subtitleFontSizeSp = v) } },
+        valueRange = 14f..30f
+    )
+
+    Text("${JiroStrings.pick(lang, "စာတန်းအမြင့်နေရာ", "Vertical Position")}: ${(cfg.subtitlePosY * 100).roundToInt()}%")
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        listOf(
+            0.86f to JiroStrings.pick(lang, "အောက်ဘက်", "Bottom"),
+            0.76f to JiroStrings.pick(lang, "အောက်အပေါ်နည်းနည်း", "Lower Third"),
+            0.50f to JiroStrings.pick(lang, "အလယ်", "Center"),
+            0.16f to JiroStrings.pick(lang, "အပေါ်ဘက်", "Top")
+        ).forEach { (pos, label) ->
+            FilterChip(
+                selected = kotlin.math.abs(cfg.subtitlePosY - pos) < 0.03f,
+                onClick = { onUpdateConfig { it.copy(subtitlePosY = pos) } },
+                label = { Text(label) }
+            )
+        }
+    }
+    Slider(
+        value = cfg.subtitlePosY.coerceIn(0.14f, 0.90f),
+        onValueChange = { v -> onUpdateConfig { it.copy(subtitlePosY = v) } },
+        valueRange = 0.14f..0.90f
+    )
+}
+
+@Composable
+private fun SubtitleColorSwatchRow(
+    swatches: List<Pair<Long, String>>,
+    selectedHex: Long,
+    onSelect: (Long) -> Unit
+) {
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        swatches.forEach { (hex, label) ->
+            val isSelected = selectedHex == hex
+            val isNone = hex == 0x00000000L
+            val swatchColor = if (isNone) MaterialTheme.colorScheme.surfaceVariant else Color(hex.toInt())
+            val iconTint = if (isNone) {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            } else if (swatchColor.luminance() > 0.45f) {
+                Color(0xFF0A1020)
+            } else {
+                Color.White
+            }
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .semantics { contentDescription = label }
+                    .clickable(role = Role.RadioButton) { onSelect(hex) },
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .border(
+                            width = if (isSelected) 2.5.dp else 1.25.dp,
+                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                            shape = CircleShape
+                        )
+                        .padding(3.dp)
+                        .clip(CircleShape)
+                        .background(swatchColor),
+                    contentAlignment = Alignment.Center
+                ) {
+                    when {
+                        isNone -> Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = null,
+                            tint = iconTint,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        isSelected -> Icon(
+                            imageVector = Icons.Default.Check,
+                            contentDescription = null,
+                            tint = iconTint,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

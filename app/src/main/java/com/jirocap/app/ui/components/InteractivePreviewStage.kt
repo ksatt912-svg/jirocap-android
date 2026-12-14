@@ -55,14 +55,17 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -77,6 +80,7 @@ import com.jirocap.app.data.local.FrameStyleMode
 import com.jirocap.app.data.local.RenderConfigEntity
 import com.jirocap.app.data.local.ScaleFitMode
 import com.jirocap.app.engine.video.GlassFrameSpec
+import com.jirocap.app.engine.video.SubtitleCueSplitter
 import kotlinx.coroutines.delay
 import java.io.File
 import kotlin.math.abs
@@ -627,17 +631,41 @@ fun InteractivePreviewStage(
                     }
                 }
 
-                // Draggable Subtitle Y Preview (NOT mirrored, 120fps local state)
+                // Draggable Subtitle Y Preview (NOT mirrored, <= 2 lines WYSIWYG for 16:9 & 9:16)
                 if (renderConfig.subtitleEnabled) {
+                    val isLandscapeStage = stageW >= stageH
+                    val minStagePx = min(stageW, stageH)
+                    val aspectMult = if (isLandscapeStage) 1.54f else 1.46f
+                    val previewTextPx = (renderConfig.subtitleFontSizeSp * aspectMult * (minStagePx / 720f))
+                        .coerceIn(with(density) { 9.5.sp.toPx() }, with(density) { 19.sp.toPx() })
+                    val previewFontSp = with(density) { previewTextPx.toSp() }
+                    val previewSubText = remember(sampleSubtitle, previewAspect, renderConfig.subtitleFontSizeSp) {
+                        val baseText = sampleSubtitle.ifBlank {
+                            "မြန်မာစာတန်း ၂ ကြောင်း နမူနာ · TTS အသံနှင့် ကိုက်ညီစွာ ထွက်ပေါ်ပါမည်။"
+                        }
+                        SubtitleCueSplitter.previewTwoLineSample(
+                            rawText = baseText,
+                            aspectRatio = previewAspect,
+                            fontSizeSp = renderConfig.subtitleFontSizeSp
+                        ).ifBlank { baseText }
+                    }
+                    val hasOutline = android.graphics.Color.alpha(renderConfig.subtitleOutlineColorHex.toInt()) > 0
+                    val shadowColor = if (hasOutline) {
+                        Color(renderConfig.subtitleOutlineColorHex.toInt()).copy(alpha = 0.92f)
+                    } else {
+                        Color(0xAA000000)
+                    }
+                    val safePadH = if (isLandscapeStage) 24.dp else 12.dp
+                    val clampedPreviewY = draftSubY.coerceIn(0.14f, 0.88f)
                     Surface(
-                        color = if (renderConfig.subtitleBoxEnabled) {
+                        color = if (renderConfig.subtitleBoxEnabled && renderConfig.subtitleBoxOpacity > 0.02f) {
                             Color(renderConfig.subtitleBoxColorHex.toInt()).copy(alpha = renderConfig.subtitleBoxOpacity)
                         } else Color.Transparent,
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier
                             .align(Alignment.Center)
-                            .offset { IntOffset(0, ((draftSubY - 0.5f) * stageH).roundToInt()) }
-                            .padding(horizontal = 14.dp)
+                            .offset { IntOffset(0, ((clampedPreviewY - 0.5f) * stageH).roundToInt()) }
+                            .padding(horizontal = safePadH)
                             .pointerInput("subtitle_drag") {
                                 detectDragGestures(
                                     onDragStart = {
@@ -656,16 +684,27 @@ fun InteractivePreviewStage(
                                     }
                                 ) { change, drag ->
                                     change.consume()
-                                    draftSubY = (draftSubY + drag.y / latestStageH).coerceIn(0.12f, 0.92f)
+                                    draftSubY = (draftSubY + drag.y / latestStageH).coerceIn(0.14f, 0.90f)
                                 }
                             }
                     ) {
                         Text(
-                            text = sampleSubtitle.ifBlank { "မြန်မာစာတန်း နမူနာ (အပေါ်/အောက် ဆွဲရွှေ့ပါ)" },
+                            text = previewSubText,
                             color = Color(renderConfig.subtitleTextColorHex.toInt()),
-                            fontSize = (renderConfig.subtitleFontSizeSp * 0.65f).coerceIn(11f, 18f).sp,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            style = TextStyle(
+                                fontSize = previewFontSp,
+                                lineHeight = previewFontSp * 1.28f,
+                                fontWeight = FontWeight.Bold,
+                                textAlign = TextAlign.Center,
+                                shadow = Shadow(
+                                    color = shadowColor,
+                                    offset = Offset(0f, 1.5f),
+                                    blurRadius = if (hasOutline) 4.5f else 3f
+                                )
+                            ),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                         )
                     }
                 }
