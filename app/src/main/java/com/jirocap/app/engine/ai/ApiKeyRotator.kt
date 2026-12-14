@@ -70,7 +70,9 @@ object ApiKeyRotator {
 
     fun isQuotaZeroError(message: String): Boolean =
         message.contains("limit: 0", ignoreCase = true) ||
-            message.contains("limit:0", ignoreCase = true)
+            message.contains("limit:0", ignoreCase = true) ||
+            message.contains("\"quota_limit_value\": \"0\"", ignoreCase = true) ||
+            message.contains("\"quota_limit_value\":\"0\"", ignoreCase = true)
 
     fun clearCooldowns() {
         globalCooldownUntilMs.clear()

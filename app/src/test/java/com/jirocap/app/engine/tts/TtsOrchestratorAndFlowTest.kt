@@ -127,4 +127,14 @@ class TtsOrchestratorAndFlowTest {
         }
         assertEquals(1_200L, safeSpans.last().endMs)
     }
+
+    @Test
+    fun recommendedWorkersEnableParallelSpeedupForEdgeGeminiAndVoxModal() {
+        assertEquals(5, TtsOrchestrator.recommendedWorkerCount(TtsEngineType.EDGE_TTS, "", 0))
+        assertEquals(4, TtsOrchestrator.recommendedWorkerCount(TtsEngineType.GEMINI_TTS, "", 35))
+        assertEquals(2, TtsOrchestrator.recommendedWorkerCount(TtsEngineType.GEMINI_TTS, "", 2))
+        assertEquals(4, TtsOrchestrator.recommendedWorkerCount(TtsEngineType.VOXCPM2, "https://abc--voxcpm2-fast.modal.run", 0))
+        assertEquals(1, TtsOrchestrator.recommendedWorkerCount(TtsEngineType.VOXCPM2, "https://example.hf.space", 0))
+        assertEquals(1, TtsOrchestrator.recommendedWorkerCount(TtsEngineType.NARA_OFFLINE, "", 10))
+    }
 }

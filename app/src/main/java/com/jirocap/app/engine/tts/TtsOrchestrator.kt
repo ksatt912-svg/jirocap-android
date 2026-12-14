@@ -20,6 +20,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -190,6 +192,17 @@ object TtsOrchestrator {
         return synthesizeClassic(context, ttsDir, segments, renderConfig, settings, voiceProfiles, onSegmentReady, onProgress)
     }
 
+    internal fun recommendedWorkerCount(
+        engine: TtsEngineType,
+        voxServerUrl: String,
+        geminiKeyCount: Int
+    ): Int = when (engine) {
+        TtsEngineType.EDGE_TTS -> 5
+        TtsEngineType.GEMINI_TTS -> geminiKeyCount.coerceIn(1, 4)
+        TtsEngineType.VOXCPM2 -> if (VoxCpmClient.normalizeServerUrl(voxServerUrl).orEmpty().contains(".modal.run", ignoreCase = true)) 4 else 1
+        TtsEngineType.NARA_OFFLINE -> 1
+    }
+
     private suspend fun synthesizeEdgeFlowGroups(
         ttsDir: File,
         allSegments: List<SegmentEntity>,
@@ -197,76 +210,93 @@ object TtsOrchestrator {
         config: RenderConfigEntity,
         onSegmentReady: suspend (SegmentEntity) -> Unit,
         onProgress: (String, Int) -> Unit
-    ): List<SegmentEntity> {
-        val updatedById = allSegments.associateBy { it.id }.toMutableMap()
+    ): List<SegmentEntity> = coroutineScope {
+        val updatedById = ConcurrentHashMap<String, SegmentEntity>()
+        allSegments.forEach { updatedById[it.id] = it }
         val groups = activeSegments.chunked(6)
-        var done = 0
-        for ((gIdx, group) in groups.withIndex()) {
-            TaskPauseController.awaitIfPaused()
-            val voice = group.first().assignedVoiceId.ifBlank { config.ttsVoiceId.ifBlank { "my-MM-NilarNeural" } }
-            val expectedFiles = group.map { seg ->
-                val hash = buildSegmentCacheKey(
-                    engine = TtsEngineType.EDGE_TTS,
-                    voice = voice,
-                    ratePercent = config.ttsRatePercent,
-                    pitchHz = config.ttsPitchHz,
-                    flowMode = SynthesisFlowMode.FLOW,
-                    text = seg.burmeseText
-                )
-                File(ttsDir, "flow_${seg.orderIndex}_$hash.wav")
-            }
-            val allCached = group.indices.all { i ->
-                val seg = group[i]
-                val expected = expectedFiles[i]
-                seg.ttsAudioPath == expected.absolutePath && expected.exists() && expected.length() > 1000L && seg.ttsDurationMs > 0L
-            }
-            if (allCached) {
-                done += group.size
-                continue
-            }
-            onProgress("Flow TTS group ${gIdx + 1}/${groups.size}...", (done * 100) / activeSegments.size)
-            val joinedText = group.joinToString(" ") { it.burmeseText.trim() }
-            val groupMp3 = File(ttsDir, "flow_group_$gIdx.mp3")
-            val groupWav = File(ttsDir, "flow_group_$gIdx.wav")
+        val totalLines = activeSegments.size
+        val doneLines = AtomicInteger(0)
+        val sem = Semaphore(5)
+        onProgress("Edge Flow TTS (5x parallel · ${groups.size} groups)...", 2)
 
-            val res = EdgeTtsClient.synthesizeToMp3(
-                text = joinedText,
-                voiceName = voice,
-                ratePercent = config.ttsRatePercent,
-                pitchHz = config.ttsPitchHz,
-                enableWordBoundary = true,
-                outputFile = groupMp3
-            )
-            AudioExtractor.decodeAudioToMonoWav(groupMp3, groupWav, targetSampleRate = 24_000)
-            val pcm = AudioPcmDsp.readWavMono(groupWav)
-            val totalDurMs = (pcm.samples.size * 1000L) / pcm.sampleRate.coerceAtLeast(1)
-            val spans = EdgeTtsClient.computeFlowLineTimeSpans(
-                lines = group.map { it.burmeseText.trim() },
-                boundaries = res.wordBoundaries,
-                totalDurationMs = totalDurMs
-            )
+        val jobs = groups.mapIndexed { gIdx, group ->
+            async {
+                sem.withPermit {
+                    TaskPauseController.awaitIfPaused()
+                    val voice = group.first().assignedVoiceId.ifBlank { config.ttsVoiceId.ifBlank { "my-MM-NilarNeural" } }
+                    val expectedFiles = group.map { seg ->
+                        val hash = buildSegmentCacheKey(
+                            engine = TtsEngineType.EDGE_TTS,
+                            voice = voice,
+                            ratePercent = config.ttsRatePercent,
+                            pitchHz = config.ttsPitchHz,
+                            flowMode = SynthesisFlowMode.FLOW,
+                            text = seg.burmeseText
+                        )
+                        File(ttsDir, "flow_${seg.orderIndex}_$hash.wav")
+                    }
+                    val allCached = expectedFiles.all { it.exists() && it.length() > 1000L }
+                    if (allCached) {
+                        group.forEachIndexed { i, seg ->
+                            val f = expectedFiles[i]
+                            val dur = AudioPcmDsp.readWavDurationMs(f)
+                            val ready = seg.copy(ttsAudioPath = f.absolutePath, ttsDurationMs = dur, status = SegmentStatus.TTS_READY.name)
+                            updatedById[seg.id] = ready
+                            onSegmentReady(ready)
+                        }
+                        val done = doneLines.addAndGet(group.size)
+                        onProgress("Edge Flow cached ($done/$totalLines)...", (done * 100) / totalLines.coerceAtLeast(1))
+                        return@withPermit
+                    }
 
-            group.forEachIndexed { idx, seg ->
-                val span = spans[idx]
-                val sIdx = ((span.startMs * pcm.sampleRate) / 1000L).toInt().coerceIn(0, pcm.samples.size)
-                val eIdx = ((span.endMs * pcm.sampleRate) / 1000L).toInt().coerceIn(sIdx, pcm.samples.size)
-                val rawSlice = pcm.samples.copyOfRange(sIdx, eIdx)
-                val trimmed = AudioPcmDsp.trimLongSilences(rawSlice, pcm.sampleRate, minSilenceMs = 900, keepSilenceMs = 250)
-                val outWav = expectedFiles[idx]
-                AudioPcmDsp.writeWavMono(trimmed, pcm.sampleRate, outWav)
-                val durMs = (trimmed.size * 1000L) / pcm.sampleRate.coerceAtLeast(1)
-                val nextSeg = seg.copy(
-                    ttsAudioPath = outWav.absolutePath,
-                    ttsDurationMs = durMs,
-                    status = SegmentStatus.TTS_READY.name
-                )
-                updatedById[seg.id] = nextSeg
-                onSegmentReady(nextSeg)
+                    val joinedText = group.joinToString(" ") { it.burmeseText.trim() }
+                    val groupMp3 = File(ttsDir, "flow_group_$gIdx.mp3")
+                    val groupWav = File(ttsDir, "flow_group_$gIdx.wav")
+
+                    val res = EdgeTtsClient.synthesizeToMp3(
+                        text = joinedText,
+                        voiceName = voice,
+                        ratePercent = config.ttsRatePercent,
+                        pitchHz = config.ttsPitchHz,
+                        enableWordBoundary = true,
+                        outputFile = groupMp3
+                    )
+                    AudioExtractor.decodeAudioToMonoWav(groupMp3, groupWav, targetSampleRate = 24_000)
+                    val pcm = AudioPcmDsp.readWavMono(groupWav)
+                    val totalDurMs = (pcm.samples.size * 1000L) / pcm.sampleRate.coerceAtLeast(1)
+                    val spans = EdgeTtsClient.computeFlowLineTimeSpans(
+                        lines = group.map { it.burmeseText.trim() },
+                        boundaries = res.wordBoundaries,
+                        totalDurationMs = totalDurMs
+                    )
+
+                    group.forEachIndexed { idx, seg ->
+                        val span = spans[idx]
+                        val sIdx = ((span.startMs * pcm.sampleRate) / 1000L).toInt().coerceIn(0, pcm.samples.size)
+                        val eIdx = ((span.endMs * pcm.sampleRate) / 1000L).toInt().coerceIn(sIdx, pcm.samples.size)
+                        val rawSlice = pcm.samples.copyOfRange(sIdx, eIdx)
+                        val trimmed = AudioPcmDsp.trimLongSilences(rawSlice, pcm.sampleRate, minSilenceMs = 900, keepSilenceMs = 250)
+                        val outWav = expectedFiles[idx]
+                        AudioPcmDsp.writeWavMono(trimmed, pcm.sampleRate, outWav)
+                        val durMs = (trimmed.size * 1000L) / pcm.sampleRate.coerceAtLeast(1)
+                        val nextSeg = seg.copy(
+                            ttsAudioPath = outWav.absolutePath,
+                            ttsDurationMs = durMs,
+                            status = SegmentStatus.TTS_READY.name
+                        )
+                        updatedById[seg.id] = nextSeg
+                        onSegmentReady(nextSeg)
+                    }
+                    runCatching { groupMp3.delete() }
+                    runCatching { groupWav.delete() }
+                    val done = doneLines.addAndGet(group.size)
+                    onProgress("Edge Flow TTS ($done/$totalLines)...", (done * 100) / totalLines.coerceAtLeast(1))
+                }
             }
-            done += group.size
         }
-        onProgress("Flow TTS Complete", 100)
-        return allSegments.map { updatedById[it.id] ?: it }
+        jobs.awaitAll()
+        onProgress("Flow TTS Complete ($totalLines/$totalLines)", 100)
+        allSegments.map { updatedById[it.id] ?: it }
     }
 
     /**
@@ -294,9 +324,8 @@ object TtsOrchestrator {
         allSegments.forEach { updatedById[it.id] = it }
 
         val naraClient = if (engine == TtsEngineType.NARA_OFFLINE) NaraTtsClient(context) else null
-        val isVoxModalParallel = engine == TtsEngineType.VOXCPM2 &&
-            VoxCpmClient.normalizeServerUrl(settings.voxCpmEndpointUrl).orEmpty().contains(".modal.run", ignoreCase = true)
-        val sem = Semaphore(if (isVoxModalParallel) 4 else 1)
+        val workers = recommendedWorkerCount(engine, settings.voxCpmEndpointUrl, settings.geminiKeyList().size)
+        val sem = Semaphore(workers)
         val voxQuality = when {
             settings.voxCpmTimesteps <= 10 -> VoxCpmQuality.PREVIEW
             settings.voxCpmTimesteps >= 18 -> VoxCpmQuality.MAX
@@ -481,6 +510,20 @@ object TtsOrchestrator {
         }
 
         val naraClient = if (activeEngine == TtsEngineType.NARA_OFFLINE) NaraTtsClient(context) else null
+        val workers = recommendedWorkerCount(activeEngine, settings.voxCpmEndpointUrl, settings.geminiKeyList().size)
+        if (workers > 1 && (activeEngine == TtsEngineType.EDGE_TTS || activeEngine == TtsEngineType.GEMINI_TTS)) {
+            return synthesizeParallelClassic(
+                ttsDir = ttsDir,
+                initialEngine = activeEngine,
+                allSegments = allSegments,
+                activeIndices = activeIndices,
+                config = config,
+                settings = settings,
+                workers = workers,
+                onSegmentReady = onSegmentReady,
+                onProgress = onProgress
+            )
+        }
         val updated = allSegments.toMutableList()
 
         for ((step, idx) in activeIndices.withIndex()) {
@@ -612,6 +655,118 @@ object TtsOrchestrator {
         }
         onProgress("TTS Ready", 100)
         return updated
+    }
+
+    private suspend fun synthesizeParallelClassic(
+        ttsDir: File,
+        initialEngine: TtsEngineType,
+        allSegments: List<SegmentEntity>,
+        activeIndices: List<Int>,
+        config: RenderConfigEntity,
+        settings: AppSettings,
+        workers: Int,
+        onSegmentReady: suspend (SegmentEntity) -> Unit,
+        onProgress: (String, Int) -> Unit
+    ): List<SegmentEntity> = coroutineScope {
+        val total = activeIndices.size
+        val doneCount = AtomicInteger(0)
+        val edgeBlocked403 = AtomicBoolean(false)
+        val sem = Semaphore(workers)
+        onProgress("TTS (${initialEngine.label} · ${workers}x parallel)...", 2)
+
+        val jobs = activeIndices.map { idx ->
+            async {
+                sem.withPermit {
+                    TaskPauseController.awaitIfPaused()
+                    val seg = allSegments[idx]
+                    val voice = seg.assignedVoiceId.ifBlank { config.ttsVoiceId }
+                    var segEngine = if (initialEngine == TtsEngineType.EDGE_TTS && edgeBlocked403.get()) {
+                        TtsEngineType.GEMINI_TTS
+                    } else initialEngine
+
+                    val cacheKey = buildSegmentCacheKey(
+                        engine = segEngine,
+                        voice = voice,
+                        ratePercent = config.ttsRatePercent,
+                        pitchHz = config.ttsPitchHz,
+                        flowMode = SynthesisFlowMode.CLASSIC,
+                        text = seg.burmeseText
+                    )
+                    val wavFile = File(ttsDir, "seg_${seg.orderIndex}_$cacheKey.wav")
+                    val finalSeg = if (wavFile.exists() && wavFile.length() > 1000L) {
+                        val cachedDur = AudioPcmDsp.readWavDurationMs(wavFile)
+                        if (cachedDur > 0L) {
+                            seg.copy(ttsAudioPath = wavFile.absolutePath, ttsDurationMs = cachedDur, status = SegmentStatus.TTS_READY.name)
+                        } else null
+                    } else null
+
+                    val readySeg = if (finalSeg != null) {
+                        finalSeg
+                    } else {
+                        try {
+                            when (segEngine) {
+                                TtsEngineType.EDGE_TTS -> {
+                                    val mp3 = File(ttsDir, "seg_${seg.orderIndex}_$cacheKey.mp3")
+                                    EdgeTtsClient.synthesizeToMp3(
+                                        text = seg.burmeseText,
+                                        voiceName = voice.ifBlank { "my-MM-NilarNeural" },
+                                        ratePercent = config.ttsRatePercent,
+                                        pitchHz = config.ttsPitchHz,
+                                        enableWordBoundary = false,
+                                        outputFile = mp3
+                                    )
+                                    AudioExtractor.decodeAudioToMonoWav(mp3, wavFile, targetSampleRate = 24_000)
+                                    val pcm = AudioPcmDsp.readWavMono(wavFile)
+                                    val trimmed = AudioPcmDsp.trimLongSilences(pcm.samples, pcm.sampleRate, minSilenceMs = 900, keepSilenceMs = 250)
+                                    AudioPcmDsp.writeWavMono(trimmed, pcm.sampleRate, wavFile)
+                                    runCatching { mp3.delete() }
+                                }
+                                TtsEngineType.GEMINI_TTS -> {
+                                    val geminiVoice = if (voice.contains("Neural", ignoreCase = true) || voice.isBlank()) {
+                                        fallbackGeminiVoiceFor(voice, seg.speakerGender)
+                                    } else voice
+                                    GeminiTtsClient.synthesizeToWav(
+                                        text = seg.burmeseText,
+                                        voiceName = geminiVoice,
+                                        settings = settings,
+                                        outputWav = wavFile
+                                    )
+                                }
+                                else -> error("Unsupported parallel classic engine: $segEngine")
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (err: Throwable) {
+                            if (segEngine == TtsEngineType.EDGE_TTS && isEdgeBlocked403(err) && settings.geminiKeyList().isNotEmpty()) {
+                                if (edgeBlocked403.compareAndSet(false, true)) {
+                                    DiagnosticsLogger.warn("TTS", "Edge TTS 403 blocked -> switching parallel workers to Gemini TTS")
+                                }
+                                GeminiTtsClient.synthesizeToWav(
+                                    text = seg.burmeseText,
+                                    voiceName = fallbackGeminiVoiceFor(voice, seg.speakerGender),
+                                    settings = settings,
+                                    outputWav = wavFile
+                                )
+                            } else {
+                                throw err
+                            }
+                        }
+                        val durMs = AudioPcmDsp.readWavDurationMs(wavFile)
+                        seg.copy(ttsAudioPath = wavFile.absolutePath, ttsDurationMs = durMs, status = SegmentStatus.TTS_READY.name)
+                    }
+
+                    onSegmentReady(readySeg)
+                    val done = doneCount.incrementAndGet()
+                    onProgress("TTS ${done}/$total (${segEngine.label})...", (done * 100) / total.coerceAtLeast(1))
+                    idx to readySeg
+                }
+            }
+        }
+
+        val updated = allSegments.toMutableList()
+        jobs.awaitAll().forEach { (idx, seg) -> updated[idx] = seg }
+        onProgress("TTS Ready ($total/$total)", 100)
+        updated
     }
 
     private suspend fun synthesizeVoxCpmParallel(
