@@ -93,6 +93,9 @@ fun StudioScreen(
     val progress by viewModel.orchestrator.progress.collectAsState()
     val isPipelinePaused by viewModel.isPipelinePaused.collectAsState()
     val selectedPartIndex by viewModel.selectedPartIndex.collectAsState()
+    val autoTenMinEnabled by viewModel.autoTenMinEnabled.collectAsState()
+    val saveEachPartToGallery by viewModel.saveEachPartToGallery.collectAsState()
+    val autoMergeParts by viewModel.autoMergeParts.collectAsState()
     val navigateToStep by viewModel.navigateToStudioStep.collectAsState()
     val logs by DiagnosticsLogger.logs.collectAsState()
     val seekMs by viewModel.previewSeekMs.collectAsState()
@@ -185,7 +188,25 @@ fun StudioScreen(
             }
         }
 
-        // Quick 2-Mode Run Bar: Auto All vs Review Script Then Render
+        val totalPartCount = remember(activeProject.sourceDurationMs) {
+            StoryMemoryBridge.computePartCount(activeProject.sourceDurationMs)
+        }
+        val completedParts = remember(activeProject.contextMemoryJson) {
+            StoryMemoryBridge.readCompletedParts(activeProject.contextMemoryJson)
+        }
+        val nextPendingPart = remember(activeProject.sourceDurationMs, completedParts) {
+            StoryMemoryBridge.nextPendingPartIndex(activeProject.sourceDurationMs, completedParts)
+        }
+        val autoButtonLabel = when {
+            totalPartCount > 1 && autoTenMinEnabled && selectedPartIndex == null && completedParts.isNotEmpty() && nextPendingPart != null ->
+                JiroStrings.pick(lang, "Auto ဆက် (${nextPendingPart + 1}/$totalPartCount)", "Resume (${nextPendingPart + 1}/$totalPartCount)")
+            totalPartCount > 1 && autoTenMinEnabled && selectedPartIndex == null ->
+                JiroStrings.pick(lang, "Auto 10m အကုန်", "Auto 10m All")
+            else ->
+                JiroStrings.pick(lang, "Auto အကုန်ထုတ်", "Auto Run All")
+        }
+
+        // Quick 2-Mode Run Bar: Auto All (with Auto 10-Min) vs Review Script Then Render
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -198,7 +219,7 @@ fun StudioScreen(
                 Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.size(4.dp))
                 Text(
-                    JiroStrings.pick(lang, "Auto အကုန်ထုတ်", "Auto Run All"),
+                    autoButtonLabel,
                     maxLines = 1
                 )
             }
@@ -210,20 +231,29 @@ fun StudioScreen(
                 Icon(Icons.Default.EditNote, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.size(4.dp))
                 Text(
-                    JiroStrings.pick(lang, "Script ကြည့်ပြီး Render", "Review Script First"),
+                    JiroStrings.pick(lang, "Script စစ်ပြီးထုတ်", "Review Script"),
                     maxLines = 1
                 )
             }
         }
 
-        // 10-Minute Part Slice & Story Continuity Memory Card (Steps 1 & 2)
+        // Auto 10-Minute Part-by-Part & Story Continuity Memory Card (Steps 1 & 2)
         if (currentStep <= 1) {
             PartAndMemoryCard(
                 lang = lang,
                 activeProject = activeProject,
                 otherProjects = allProjects.filter { it.id != activeProject.id && (it.castRegistryJson != "[]" || it.continuityLedgerJson != "[]") },
+                autoTenMinEnabled = autoTenMinEnabled,
+                saveEachPartToGallery = saveEachPartToGallery,
+                autoMergeParts = autoMergeParts,
                 selectedPartIndex = selectedPartIndex,
+                completedParts = completedParts,
+                isBusy = progress.isRunning,
+                onToggleAutoTenMin = { viewModel.setAutoTenMinEnabled(it) },
+                onToggleSaveEachPart = { viewModel.setSaveEachPartToGallery(it) },
+                onToggleAutoMerge = { viewModel.setAutoMergeParts(it) },
                 onSelectPart = { viewModel.selectPartIndex(it) },
+                onResetAutoParts = { viewModel.resetAutoPartsProgress() },
                 onLinkProjectMemory = { viewModel.linkPreviousProjectMemory(it) },
                 onImportMemoryJson = { memoryPicker.launch("*/*") },
                 onExportMemoryJson = {
@@ -871,8 +901,17 @@ private fun PartAndMemoryCard(
     lang: String,
     activeProject: ProjectEntity,
     otherProjects: List<ProjectEntity>,
+    autoTenMinEnabled: Boolean,
+    saveEachPartToGallery: Boolean,
+    autoMergeParts: Boolean,
     selectedPartIndex: Int?,
+    completedParts: Set<Int>,
+    isBusy: Boolean,
+    onToggleAutoTenMin: (Boolean) -> Unit,
+    onToggleSaveEachPart: (Boolean) -> Unit,
+    onToggleAutoMerge: (Boolean) -> Unit,
     onSelectPart: (Int?) -> Unit,
+    onResetAutoParts: () -> Unit,
     onLinkProjectMemory: (String) -> Unit,
     onImportMemoryJson: () -> Unit,
     onExportMemoryJson: () -> Unit
@@ -889,6 +928,10 @@ private fun PartAndMemoryCard(
     val linkedFrom = remember(activeProject.contextMemoryJson) {
         StoryMemoryBridge.readLinkedSourceLabel(activeProject.contextMemoryJson)
     }
+    val nextPending = remember(activeProject.sourceDurationMs, completedParts) {
+        StoryMemoryBridge.nextPendingPartIndex(activeProject.sourceDurationMs, completedParts)
+    }
+    var showManualParts by remember(activeProject.id) { mutableStateOf(false) }
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -898,40 +941,158 @@ private fun PartAndMemoryCard(
             Text(
                 JiroStrings.pick(
                     lang,
-                    "10-Min အပိုင်းလိုက် Render & ဇာတ်လမ်း Memory ချိတ်ဆက်မှု",
-                    "10-Min Part Slicing & Story Continuity Memory"
+                    "Auto 10-Min အပိုင်းလိုက် & ဇာတ်လမ်း Memory",
+                    "Auto 10-Min Batch & Story Continuity Memory"
                 ),
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold
             )
 
             if (partCount > 1) {
-                Text(
-                    JiroStrings.pick(
-                        lang,
-                        "API Key မပူအောင် 10 မိနစ်တစ်ပိုင်းစီ ရွေးထုတ်ပြီး နောက်အပိုင်းမှာ အရင် Memory အလိုအလျောက် ဆက်ယူနိုင်ပါသည်။",
-                        "Process 10-minute parts so API keys rest; Cast & Continuity carry over automatically."
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    FilterChip(
-                        selected = selectedPartIndex == null,
-                        onClick = { onSelectPart(null) },
-                        label = { Text(JiroStrings.pick(lang, "အပြည့် (Full)", "Full Video")) }
-                    )
-                    for (pIdx in 0 until partCount) {
-                        FilterChip(
-                            selected = selectedPartIndex == pIdx,
-                            onClick = { onSelectPart(pIdx) },
-                            label = { Text(StoryMemoryBridge.formatPartLabel(activeProject.sourceDurationMs, pIdx)) }
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(
+                            JiroStrings.pick(
+                                lang,
+                                "Auto 10-Min သူ့ဘာသာ အပိုင်းလိုက်လုပ်မည်",
+                                "Auto 10-Min Part-by-Part Loop"
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold
                         )
+                        Text(
+                            JiroStrings.pick(
+                                lang,
+                                "စုစုပေါင်း $partCount ပိုင်း · တစ်ချက်နှိပ်ရုံနဲ့ Part 1 မှ Part $partCount ထိ Memory ဆက်ယူပြီး အလိုအလျောက် Render ထုတ်ပေးမည်။",
+                                "$partCount parts total · One tap runs Part 1 to $partCount automatically with Story Memory carryover."
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = autoTenMinEnabled,
+                        enabled = !isBusy,
+                        onCheckedChange = onToggleAutoTenMin
+                    )
+                }
+
+                if (autoTenMinEnabled) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = saveEachPartToGallery,
+                            enabled = !isBusy,
+                            onClick = { onToggleSaveEachPart(!saveEachPartToGallery) },
+                            label = { Text(JiroStrings.pick(lang, "အပိုင်းတိုင်း Gallery သိမ်း", "Save Each Part")) }
+                        )
+                        FilterChip(
+                            selected = autoMergeParts,
+                            enabled = !isBusy,
+                            onClick = { onToggleAutoMerge(!autoMergeParts) },
+                            label = { Text(JiroStrings.pick(lang, "ပြီးရင် ၁ ပုဒ်တည်း ပေါင်းသိမ်း", "Auto-Merge Full Video")) }
+                        )
+                    }
+                }
+
+                if (completedParts.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val statusText = if (nextPending != null) {
+                            JiroStrings.pick(
+                                lang,
+                                "ပြီးစီးပြီး: ${completedParts.size}/$partCount ပိုင်း · နောက်ဆက်မည်: Part ${nextPending + 1}",
+                                "Done: ${completedParts.size}/$partCount parts · Next: Part ${nextPending + 1}"
+                            )
+                        } else {
+                            JiroStrings.pick(
+                                lang,
+                                "အားလုံးပြီးစီးပါပြီ ($partCount/$partCount ပိုင်း)",
+                                "All $partCount/$partCount parts completed"
+                            )
+                        }
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = onResetAutoParts,
+                            enabled = !isBusy
+                        ) {
+                            Text(JiroStrings.pick(lang, "Part 1 ပြန်စ", "Reset"))
+                        }
+                    }
+                }
+
+                // Optional manual single-part picker (tucked cleanly so default Auto 10-Min stays uncluttered)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val manualLabel = if (selectedPartIndex != null) {
+                        JiroStrings.pick(
+                            lang,
+                            "ကိုယ်တိုင်ရွေးထား: ${StoryMemoryBridge.formatPartLabel(activeProject.sourceDurationMs, selectedPartIndex)}",
+                            "Manual Part: ${StoryMemoryBridge.formatPartLabel(activeProject.sourceDurationMs, selectedPartIndex)}"
+                        )
+                    } else {
+                        JiroStrings.pick(lang, "တစ်ပိုင်းချင်း ကိုယ်တိုင်ရွေးမည် (Optional)", "Pick Single Part Manually (Optional)")
+                    }
+                    Text(
+                        text = manualLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (selectedPartIndex != null) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    TextButton(onClick = { showManualParts = !showManualParts }) {
+                        Text(JiroStrings.pick(lang, if (showManualParts) "ပိတ်" else "ရွေးမည်", if (showManualParts) "Hide" else "Choose"))
+                    }
+                }
+
+                if (showManualParts || selectedPartIndex != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilterChip(
+                            selected = selectedPartIndex == null,
+                            enabled = !isBusy,
+                            onClick = { onSelectPart(null) },
+                            label = {
+                                Text(
+                                    JiroStrings.pick(
+                                        lang,
+                                        if (autoTenMinEnabled) "Auto 10m (အားလုံး)" else "အပြည့် (Full)",
+                                        if (autoTenMinEnabled) "Auto 10m (All)" else "Full Video"
+                                    )
+                                )
+                            }
+                        )
+                        for (pIdx in 0 until partCount) {
+                            val isDone = pIdx in completedParts
+                            val lbl = StoryMemoryBridge.formatPartLabel(activeProject.sourceDurationMs, pIdx)
+                            FilterChip(
+                                selected = selectedPartIndex == pIdx,
+                                enabled = !isBusy,
+                                onClick = { onSelectPart(pIdx) },
+                                label = { Text(if (isDone) "✓ $lbl" else lbl) }
+                            )
+                        }
                     }
                 }
             }

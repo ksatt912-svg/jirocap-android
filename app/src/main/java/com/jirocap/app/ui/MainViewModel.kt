@@ -99,15 +99,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _isPipelinePaused = MutableStateFlow(false)
     val isPipelinePaused: StateFlow<Boolean> = _isPipelinePaused.asStateFlow()
 
-    // null = Full Video, 0 = Part 1 (0-10m), 1 = Part 2 (10-20m), etc.
+    // null = Auto (or Full when Auto 10-Min is OFF); >= 0 = Manual single-part override
     private val _selectedPartIndex = MutableStateFlow<Int?>(null)
     val selectedPartIndex: StateFlow<Int?> = _selectedPartIndex.asStateFlow()
+
+    // Default ON: automatically processes long videos (>10m) in sequential 10-minute parts with memory carryover
+    private val _autoTenMinEnabled = MutableStateFlow(true)
+    val autoTenMinEnabled: StateFlow<Boolean> = _autoTenMinEnabled.asStateFlow()
+
+    private val _saveEachPartToGallery = MutableStateFlow(true)
+    val saveEachPartToGallery: StateFlow<Boolean> = _saveEachPartToGallery.asStateFlow()
+
+    private val _autoMergeParts = MutableStateFlow(true)
+    val autoMergeParts: StateFlow<Boolean> = _autoMergeParts.asStateFlow()
 
     private val _navigateToStudioStep = MutableStateFlow<Int?>(null)
     val navigateToStudioStep: StateFlow<Int?> = _navigateToStudioStep.asStateFlow()
 
     fun selectPartIndex(partIndex: Int?) {
         _selectedPartIndex.value = partIndex
+    }
+
+    fun setAutoTenMinEnabled(enabled: Boolean) {
+        _autoTenMinEnabled.value = enabled
+        if (enabled) _selectedPartIndex.value = null
+    }
+
+    fun setSaveEachPartToGallery(enabled: Boolean) {
+        _saveEachPartToGallery.value = enabled
+    }
+
+    fun setAutoMergeParts(enabled: Boolean) {
+        _autoMergeParts.value = enabled
+    }
+
+    fun resetAutoPartsProgress() {
+        val pid = _selectedProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            orchestrator.resetAutoPartsProgress(pid)
+            _selectedPartIndex.value = null
+            _statusBanner.value = "Auto 10-Min progress reset (Part 1 မှ ပြန်စနိုင်ပါပြီ)"
+        }
+    }
+
+    private fun resolveTargetPartIndexForManualOrReview(project: ProjectEntity): Int? {
+        val manual = _selectedPartIndex.value
+        if (manual != null) return manual
+        val partCount = StoryMemoryBridge.computePartCount(project.sourceDurationMs)
+        if (partCount <= 1 || !_autoTenMinEnabled.value) return null
+        val completed = StoryMemoryBridge.readCompletedParts(project.contextMemoryJson)
+        return StoryMemoryBridge.nextPendingPartIndex(project.sourceDurationMs, completed) ?: 0
     }
 
     fun consumeStudioStepNavigation() {
@@ -366,14 +407,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun runExtract(useOcr: Boolean, lang: OcrScriptLanguage = OcrScriptLanguage.CHINESE) {
         val pid = _selectedProjectId.value ?: return
-        val partIdx = _selectedPartIndex.value
+        val proj = activeProject.value
+        val partIdx = proj?.let { resolveTargetPartIndexForManualOrReview(it) } ?: _selectedPartIndex.value
         lastPipelineAction = { runExtract(useOcr, lang) }
         launchPipelineTask { orchestrator.runExtractAudioOrOcr(pid, useOcr, lang, partIndex = partIdx) }
     }
 
     fun runScript(forceReanalyze: Boolean = false) {
         val pid = _selectedProjectId.value ?: return
-        val partIdx = _selectedPartIndex.value
+        val proj = activeProject.value
+        val partIdx = proj?.let { resolveTargetPartIndexForManualOrReview(it) } ?: _selectedPartIndex.value
         lastPipelineAction = { runScript(forceReanalyze) }
         launchPipelineTask { orchestrator.runScriptGeneration(pid, forceReanalyze, partIndex = partIdx) }
     }
@@ -386,21 +429,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun runRender() {
         val pid = _selectedProjectId.value ?: return
-        val partIdx = _selectedPartIndex.value
+        val proj = activeProject.value
+        val partIdx = proj?.let { resolveTargetPartIndexForManualOrReview(it) } ?: _selectedPartIndex.value
         lastPipelineAction = { runRender() }
         launchPipelineTask { orchestrator.runRenderAndExport(pid, saveToGallery = true, partIndex = partIdx) }
     }
 
     fun runAutoAll() {
         val pid = _selectedProjectId.value ?: return
-        val partIdx = _selectedPartIndex.value
+        val proj = activeProject.value
+        val partCount = proj?.let { StoryMemoryBridge.computePartCount(it.sourceDurationMs) } ?: 1
+        val manualPartIdx = _selectedPartIndex.value
+        val useAutoTenMin = partCount > 1 && _autoTenMinEnabled.value && manualPartIdx == null
+        val saveEach = _saveEachPartToGallery.value
+        val autoMerge = _autoMergeParts.value
         lastPipelineAction = { runAutoAll() }
-        launchPipelineTask { orchestrator.runAutoFullPipeline(pid, partIndex = partIdx) }
+        launchPipelineTask {
+            if (useAutoTenMin) {
+                orchestrator.runAutoTenMinPartsPipeline(
+                    projectId = pid,
+                    saveEachPartToGallery = saveEach,
+                    autoMergeFullVideo = autoMerge
+                )
+            } else {
+                orchestrator.runAutoFullPipeline(pid, partIndex = manualPartIdx)
+            }
+        }
     }
 
     fun runReviewScriptFirst() {
         val pid = _selectedProjectId.value ?: return
-        val partIdx = _selectedPartIndex.value
+        val proj = activeProject.value
+        val partIdx = proj?.let { resolveTargetPartIndexForManualOrReview(it) } ?: _selectedPartIndex.value
         lastPipelineAction = { runReviewScriptFirst() }
         launchPipelineTask {
             val ok = orchestrator.runScriptForReview(pid, partIndex = partIdx)
@@ -412,7 +472,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun runVoiceAndRender() {
         val pid = _selectedProjectId.value ?: return
-        val partIdx = _selectedPartIndex.value
+        val proj = activeProject.value
+        val partIdx = proj?.let { resolveTargetPartIndexForManualOrReview(it) } ?: _selectedPartIndex.value
         lastPipelineAction = { runVoiceAndRender() }
         launchPipelineTask { orchestrator.runVoiceAndRender(pid, partIndex = partIdx) }
     }

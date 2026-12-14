@@ -1,6 +1,7 @@
 package com.jirocap.app.engine.ai
 
 import com.google.gson.Gson
+import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.google.gson.reflect.TypeToken
@@ -104,6 +105,47 @@ object StoryMemoryBridge {
         if (sourceTitle.isNotBlank()) out.addProperty("linked_from_title", sourceTitle)
         if (partLabel.isNotBlank()) out.addProperty("linked_part_label", partLabel)
         return gson.toJson(out)
+    }
+
+    fun readCompletedParts(contextMemoryJson: String?): Set<Int> {
+        if (contextMemoryJson.isNullOrBlank()) return emptySet()
+        return runCatching {
+            val obj = JsonParser.parseString(contextMemoryJson).asJsonObject
+            val arr = obj.getAsJsonArray("completed_parts") ?: return emptySet()
+            arr.mapNotNull { el -> runCatching { el.asInt }.getOrNull() }.toSet()
+        }.getOrDefault(emptySet())
+    }
+
+    fun markPartCompleted(contextMemoryJson: String, partIndex: Int): String {
+        val existingObj = runCatching { JsonParser.parseString(contextMemoryJson).asJsonObject }.getOrNull()
+        val out = existingObj ?: JsonObject()
+        val nextSet = (readCompletedParts(contextMemoryJson) + partIndex).sorted()
+        val arr = JsonArray()
+        nextSet.forEach { arr.add(it) }
+        out.add("completed_parts", arr)
+        return gson.toJson(out)
+    }
+
+    fun clearCompletedParts(contextMemoryJson: String): String {
+        val existingObj = runCatching { JsonParser.parseString(contextMemoryJson).asJsonObject }.getOrNull()
+        val out = existingObj ?: JsonObject()
+        out.remove("completed_parts")
+        return gson.toJson(out)
+    }
+
+    fun withStoryContextPreservingMeta(existingContextJson: String, newStoryContext: String): String {
+        val existingObj = runCatching { JsonParser.parseString(existingContextJson).asJsonObject }.getOrNull()
+        val out = existingObj ?: JsonObject()
+        out.addProperty("story_context", newStoryContext)
+        return gson.toJson(out)
+    }
+
+    fun nextPendingPartIndex(durationMs: Long, completedParts: Set<Int>): Int? {
+        val count = computePartCount(durationMs)
+        for (i in 0 until count) {
+            if (i !in completedParts) return i
+        }
+        return null
     }
 
     fun readPriorTailText(contextMemoryJson: String?): String {

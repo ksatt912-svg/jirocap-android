@@ -23,12 +23,14 @@ import com.jirocap.app.engine.audio.AudioExtractor
 import com.jirocap.app.engine.audio.OwnVoiceSmartSplitter
 import com.jirocap.app.engine.tts.TtsOrchestrator
 import com.jirocap.app.engine.video.GalleryExportHelper
+import com.jirocap.app.engine.video.Mp4LosslessMerger
 import com.jirocap.app.engine.video.RenderEngine
 import com.jirocap.app.service.RenderForegroundService
 import com.jirocap.app.util.DiagnosticsLogger
 import com.jirocap.app.util.TaskPauseController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -54,27 +56,40 @@ class PipelineOrchestrator(
     val progress: StateFlow<PipelineProgress> = _progress.asStateFlow()
 
     private var lastLoggedMsg: String = ""
+    private var progressPrefix: String = ""
+    private var keepServiceRunning: Boolean = false
 
     private fun report(step: Int, msg: String, pct: Int) {
-        _progress.value = PipelineProgress(true, step, msg, pct, null)
-        RenderForegroundService.updateProgress(context, msg, pct)
-        if (msg != lastLoggedMsg) {
-            lastLoggedMsg = msg
-            DiagnosticsLogger.info("Step $step", "$msg ($pct%)")
+        val fullMsg = if (progressPrefix.isNotEmpty() && !msg.startsWith(progressPrefix)) "$progressPrefix$msg" else msg
+        _progress.value = PipelineProgress(true, step, fullMsg, pct, null)
+        RenderForegroundService.updateProgress(context, fullMsg, pct)
+        if (fullMsg != lastLoggedMsg) {
+            lastLoggedMsg = fullMsg
+            DiagnosticsLogger.info("Step $step", "$fullMsg ($pct%)")
         }
     }
 
     private fun finish(step: Int, msg: String) {
-        _progress.value = PipelineProgress(false, step, msg, 100, null)
-        DiagnosticsLogger.success("Step $step", msg)
-        lastLoggedMsg = ""
-        RenderForegroundService.stop(context)
+        val fullMsg = if (progressPrefix.isNotEmpty() && !msg.startsWith(progressPrefix)) "$progressPrefix$msg" else msg
+        if (keepServiceRunning) {
+            _progress.value = PipelineProgress(true, step, fullMsg, 100, null)
+            DiagnosticsLogger.success("Step $step", fullMsg)
+            lastLoggedMsg = ""
+        } else {
+            _progress.value = PipelineProgress(false, step, fullMsg, 100, null)
+            DiagnosticsLogger.success("Step $step", fullMsg)
+            lastLoggedMsg = ""
+            RenderForegroundService.stop(context)
+        }
     }
 
     private fun fail(step: Int, err: Throwable) {
-        DiagnosticsLogger.error("Pipeline", err.message ?: "Pipeline failed", err)
+        val fullMsg = if (progressPrefix.isNotEmpty()) "$progressPrefix${err.message ?: "Error"}" else (err.message ?: "Error")
+        DiagnosticsLogger.error("Pipeline", fullMsg, err)
         lastLoggedMsg = ""
-        _progress.value = PipelineProgress(false, step, err.message ?: "Error", 0, err.message)
+        progressPrefix = ""
+        keepServiceRunning = false
+        _progress.value = PipelineProgress(false, step, fullMsg, 0, fullMsg)
         RenderForegroundService.stop(context)
     }
 
@@ -82,6 +97,8 @@ class PipelineOrchestrator(
         TaskPauseController.resume()
         DiagnosticsLogger.warn("Pipeline", reason)
         lastLoggedMsg = ""
+        progressPrefix = ""
+        keepServiceRunning = false
         _progress.value = PipelineProgress(false, _progress.value.stepIndex, reason, 0, null)
         RenderForegroundService.stop(context)
     }
@@ -327,6 +344,7 @@ class PipelineOrchestrator(
                     db.projectDao().update(
                         project.copy(
                             castRegistryJson = gson.toJson(mapped.castCharacters),
+                            stage1CacheHash = computeStage1CacheHash(project, partIndex),
                             currentStep = 3,
                             updatedAtMs = System.currentTimeMillis()
                         )
@@ -403,10 +421,15 @@ class PipelineOrchestrator(
                         }
                     }
 
+                    val mergedContextMemory = StoryMemoryBridge.withStoryContextPreservingMeta(
+                        project.contextMemoryJson,
+                        contextMemory
+                    )
                     db.segmentDao().upsertAll(updated)
                     db.projectDao().update(
                         project.copy(
-                            contextMemoryJson = contextMemory,
+                            contextMemoryJson = mergedContextMemory,
+                            stage1CacheHash = computeStage1CacheHash(project, partIndex),
                             currentStep = 3,
                             updatedAtMs = System.currentTimeMillis()
                         )
@@ -486,15 +509,17 @@ class PipelineOrchestrator(
     suspend fun runRenderAndExport(
         projectId: String,
         saveToGallery: Boolean = true,
-        partIndex: Int? = null
+        partIndex: Int? = null,
+        customOutputFile: File? = null
     ) = withContext(Dispatchers.IO) {
         try {
             val project = db.projectDao().getById(projectId) ?: error("Project not found")
             val segments = db.segmentDao().getByProject(projectId)
             val renderCfg = db.renderConfigDao().getByProject(projectId) ?: RenderConfigEntity(projectId)
             val dir = projectDir(projectId)
-            val partSuffix = if (partIndex != null) "_Part${partIndex + 1}" else ""
-            val outMp4 = File(dir, "JiroCap_${project.id.take(6)}${partSuffix}_${System.currentTimeMillis()}.mp4")
+            val partSuffix = if (partIndex != null) "_Part%02d".format(partIndex + 1) else ""
+            val outMp4 = customOutputFile ?: File(dir, "JiroCap_${project.id.take(6)}${partSuffix}_${System.currentTimeMillis()}.mp4")
+            outMp4.parentFile?.mkdirs()
 
             RenderEngine.renderProject(
                 context = context,
@@ -508,8 +533,25 @@ class PipelineOrchestrator(
             if (saveToGallery) {
                 GalleryExportHelper.saveMp4ToGallery(context, outMp4, "${project.title}${partSuffix}_JiroCap.mp4")
             }
-            db.projectDao().update(project.copy(outputVideoPath = outMp4.absolutePath, updatedAtMs = System.currentTimeMillis()))
-            finish(4, "Exported to Gallery: ${project.title}${partSuffix}_JiroCap.mp4")
+            val latestProject = db.projectDao().getById(projectId) ?: project
+            val nextContext = if (partIndex != null) {
+                StoryMemoryBridge.markPartCompleted(latestProject.contextMemoryJson, partIndex)
+            } else {
+                latestProject.contextMemoryJson
+            }
+            db.projectDao().update(
+                latestProject.copy(
+                    outputVideoPath = outMp4.absolutePath,
+                    contextMemoryJson = nextContext,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            )
+            val doneMsg = if (saveToGallery) {
+                "Exported to Gallery: ${project.title}${partSuffix}_JiroCap.mp4"
+            } else {
+                "Rendered part: ${outMp4.name}"
+            }
+            finish(4, doneMsg)
         } catch (ce: CancellationException) {
             markCancelled()
             throw ce
@@ -519,20 +561,165 @@ class PipelineOrchestrator(
     }
 
     /**
-     * One-tap Auto All pipeline: Extract (if needed) -> Script -> TTS Voice -> GPU Render & Save to Gallery.
+     * One-tap Auto All pipeline for a single pass (short video or specific manual part).
      */
     suspend fun runAutoFullPipeline(projectId: String, partIndex: Int? = null) {
         val project = db.projectDao().getById(projectId) ?: return
-        val existingSegments = db.segmentDao().getByProject(projectId)
-        if (project.mode() != WorkflowMode.ORIGINAL_RECAP && existingSegments.isEmpty()) {
-            runExtractAudioOrOcr(projectId, useOcr = false, partIndex = partIndex)
+        keepServiceRunning = true
+        try {
+            val existingSegments = db.segmentDao().getByProject(projectId)
+            if (project.mode() != WorkflowMode.ORIGINAL_RECAP && existingSegments.isEmpty()) {
+                runExtractAudioOrOcr(projectId, useOcr = false, partIndex = partIndex)
+                if (_progress.value.error != null) return
+            }
+            runScriptGeneration(projectId, forceReanalyzeVideo = false, partIndex = partIndex)
             if (_progress.value.error != null) return
+            runVoiceSynthesis(projectId)
+            if (_progress.value.error != null) return
+            keepServiceRunning = false
+            runRenderAndExport(projectId, saveToGallery = true, partIndex = partIndex)
+        } finally {
+            keepServiceRunning = false
+            progressPrefix = ""
         }
-        runScriptGeneration(projectId, forceReanalyzeVideo = false, partIndex = partIndex)
-        if (_progress.value.error != null) return
-        runVoiceSynthesis(projectId)
-        if (_progress.value.error != null) return
-        runRenderAndExport(projectId, saveToGallery = true, partIndex = partIndex)
+    }
+
+    /**
+     * True unattended Auto 10-Minute Part-by-Part pipeline for long videos (>10 mins):
+     * Automatically processes Part 1 -> Part 2 -> ... -> Part N sequentially, carrying Cast +
+     * Story Continuity Memory across parts, saving each rendered 10-min part safely on disk & Gallery,
+     * resting API keys briefly between parts, resuming cleanly from the next pending part on restart,
+     * and optionally lossless-merging all parts into one seamless full movie MP4 at the end.
+     */
+    suspend fun runAutoTenMinPartsPipeline(
+        projectId: String,
+        saveEachPartToGallery: Boolean = true,
+        autoMergeFullVideo: Boolean = true,
+        cooldownSecondsBetweenParts: Int = 10
+    ) = withContext(Dispatchers.IO) {
+        val initialProject = db.projectDao().getById(projectId) ?: return@withContext
+        val partCount = StoryMemoryBridge.computePartCount(initialProject.sourceDurationMs)
+        if (partCount <= 1) {
+            runAutoFullPipeline(projectId, partIndex = null)
+            return@withContext
+        }
+
+        val dir = projectDir(projectId)
+        val partsDir = File(dir, "auto_parts").apply { mkdirs() }
+        keepServiceRunning = true
+        try {
+            for (pIdx in 0 until partCount) {
+                TaskPauseController.awaitIfPaused()
+                val curProj = db.projectDao().getById(projectId) ?: return@withContext
+                val completedSet = StoryMemoryBridge.readCompletedParts(curProj.contextMemoryJson)
+                val partFile = File(partsDir, "part_%02d.mp4".format(pIdx + 1))
+
+                if (pIdx in completedSet && partFile.exists() && partFile.length() > 50_000L) {
+                    DiagnosticsLogger.info(
+                        "Auto10m",
+                        "Skipping completed Part ${pIdx + 1}/$partCount (${partFile.length() / 1024} KB)"
+                    )
+                    continue
+                }
+
+                val partLabel = StoryMemoryBridge.formatPartLabel(curProj.sourceDurationMs, pIdx)
+                progressPrefix = "[$partLabel · ${pIdx + 1}/$partCount] "
+                DiagnosticsLogger.info("Auto10m", "Starting $partLabel (${pIdx + 1}/$partCount)")
+
+                val existingSegs = db.segmentDao().getByProject(projectId)
+                val partHash = computeStage1CacheHash(curProj, pIdx)
+                val partScriptAlreadyReady = curProj.stage1CacheHash == partHash &&
+                    existingSegs.any { !it.isSkipped && it.burmeseText.isNotBlank() }
+
+                if (partScriptAlreadyReady) {
+                    DiagnosticsLogger.info("Auto10m", "Reusing saved script for $partLabel (resuming at TTS/Render)")
+                } else {
+                    // Non-Original-Recap modes extract audio slice for this 10-minute window
+                    if (curProj.mode() != WorkflowMode.ORIGINAL_RECAP) {
+                        runExtractAudioOrOcr(projectId, useOcr = false, partIndex = pIdx)
+                        if (_progress.value.error != null) return@withContext
+                    }
+
+                    runScriptGeneration(projectId, forceReanalyzeVideo = false, partIndex = pIdx)
+                    if (_progress.value.error != null) return@withContext
+                }
+
+                runVoiceSynthesis(projectId)
+                if (_progress.value.error != null) return@withContext
+
+                runRenderAndExport(
+                    projectId = projectId,
+                    saveToGallery = saveEachPartToGallery,
+                    partIndex = pIdx,
+                    customOutputFile = partFile
+                )
+                if (_progress.value.error != null) return@withContext
+
+                // Clean temporary per-part caches so 2-3 hour movies never fill phone storage
+                runCatching { File(dir, "render_work").deleteRecursively() }
+                runCatching { File(dir, "stage1_tmp").deleteRecursively() }
+                runCatching { File(dir, "tts_segments").deleteRecursively() }
+
+                // Brief API key cooldown before automatically advancing to the next 10-minute part
+                if (pIdx + 1 < partCount && cooldownSecondsBetweenParts > 0) {
+                    for (sec in cooldownSecondsBetweenParts downTo 1) {
+                        TaskPauseController.awaitIfPaused()
+                        report(
+                            4,
+                            "Part ${pIdx + 1}/$partCount ပြီး · API Key နားနေသည် (${sec}s) -> Part ${pIdx + 2}/$partCount",
+                            100
+                        )
+                        delay(1_000L)
+                    }
+                }
+            }
+
+            // All 10-minute parts done -> optional lossless merge into one full video
+            progressPrefix = ""
+            val renderedParts = (0 until partCount)
+                .map { File(partsDir, "part_%02d.mp4".format(it + 1)) }
+                .filter { it.exists() && it.length() > 50_000L }
+
+            val finalProject = db.projectDao().getById(projectId) ?: initialProject
+            if (autoMergeFullVideo && renderedParts.size > 1) {
+                report(4, "Merging ${renderedParts.size}/$partCount parts into full video (lossless)...", 95)
+                val fullOut = File(dir, "JiroCap_${finalProject.id.take(6)}_Full_${System.currentTimeMillis()}.mp4")
+                Mp4LosslessMerger.mergeChunks(renderedParts, fullOut)
+                GalleryExportHelper.saveMp4ToGallery(context, fullOut, "${finalProject.title}_Full_JiroCap.mp4")
+                db.projectDao().update(
+                    finalProject.copy(
+                        outputVideoPath = fullOut.absolutePath,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                )
+                keepServiceRunning = false
+                finish(4, "Auto 10-Min ပြီးပါပြီ (${renderedParts.size}/$partCount ပိုင်း + Full Video Gallery သိမ်းပြီး)")
+            } else {
+                keepServiceRunning = false
+                finish(4, "Auto 10-Min ပြီးပါပြီ (${renderedParts.size}/$partCount ပိုင်း Gallery သိမ်းပြီး)")
+            }
+        } catch (ce: CancellationException) {
+            markCancelled("Auto 10-Min stopped (ပြီးပြီးသားအပိုင်းများ သိမ်းထားပြီးပါပြီ · ပြန်နှိပ်ရင် ဆက်လုပ်ပါမည်)")
+            throw ce
+        } catch (t: Throwable) {
+            fail(4, t)
+        } finally {
+            keepServiceRunning = false
+            progressPrefix = ""
+        }
+    }
+
+    suspend fun resetAutoPartsProgress(projectId: String) = withContext(Dispatchers.IO) {
+        val project = db.projectDao().getById(projectId) ?: return@withContext
+        runCatching { File(projectDir(projectId), "auto_parts").deleteRecursively() }
+        db.projectDao().update(
+            project.copy(
+                contextMemoryJson = StoryMemoryBridge.clearCompletedParts(project.contextMemoryJson),
+                stage1CacheHash = "",
+                updatedAtMs = System.currentTimeMillis()
+            )
+        )
+        DiagnosticsLogger.info("Auto10m", "Reset completed parts progress for ${project.title}")
     }
 
     /**
