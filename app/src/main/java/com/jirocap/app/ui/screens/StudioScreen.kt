@@ -16,7 +16,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -31,6 +33,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -59,9 +62,11 @@ import com.jirocap.app.engine.tts.VoicePreviewManager
 import com.jirocap.app.engine.tts.VoicePreviewPhase
 import com.jirocap.app.engine.tts.VoicePreviewUiState
 import com.jirocap.app.ui.MainViewModel
+import com.jirocap.app.ui.components.DiagnosticsLogBox
 import com.jirocap.app.ui.components.InteractivePreviewStage
 import com.jirocap.app.ui.components.VisualFinishPanels
 import com.jirocap.app.ui.i18n.JiroStrings
+import com.jirocap.app.util.DiagnosticsLogger
 import kotlin.math.roundToInt
 
 @Composable
@@ -76,6 +81,7 @@ fun StudioScreen(
     val settings by viewModel.settings.collectAsState()
     val previewState by viewModel.voicePreviewState.collectAsState()
     val progress by viewModel.orchestrator.progress.collectAsState()
+    val logs by DiagnosticsLogger.logs.collectAsState()
     val seekMs by viewModel.previewSeekMs.collectAsState()
 
     val activeProject = project
@@ -160,13 +166,46 @@ fun StudioScreen(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = progress.error ?: "${progress.message} (${progress.percent}%)",
-                        color = if (progress.error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                    if (progress.isRunning) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (progress.error != null) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.ErrorOutline,
+                                contentDescription = "Pipeline Error",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = JiroStrings.pick(lang, "အမှားဖြစ်ပွားပါသည်", "Pipeline Error"),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                        Text(
+                            text = progress.error.orEmpty(),
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { viewModel.retryLastPipelineAction() }) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.size(4.dp))
+                                Text(JiroStrings.pick(lang, "ပြန်ကြိုးစားမည်", "Retry"))
+                            }
+                            TextButton(onClick = { viewModel.dismissPipelineError() }) {
+                                Text(JiroStrings.pick(lang, "ပိတ်မည်", "Dismiss"))
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "${progress.message} (${progress.percent}%)",
+                            color = MaterialTheme.colorScheme.onSurface,
+                            style = MaterialTheme.typography.bodySmall
+                        )
                         LinearProgressIndicator(
                             progress = { (progress.percent / 100f).coerceIn(0f, 1f) },
                             modifier = Modifier.fillMaxWidth()
@@ -175,6 +214,16 @@ fun StudioScreen(
                 }
             }
         }
+
+        // Live Log Box right inside Studio so users always see API rotation, TTS & Render details
+        DiagnosticsLogBox(
+            lang = lang,
+            logs = logs,
+            collapsible = true,
+            initiallyExpanded = progress.isRunning || progress.error != null,
+            maxHeightDp = 170,
+            onCopied = { viewModel.showBanner("Logs copied to clipboard") }
+        )
 
         // Interactive WYSIWYG Preview Stage (always available in Steps 2..4 so tapping script jumps video!)
         if (currentStep >= 2) {

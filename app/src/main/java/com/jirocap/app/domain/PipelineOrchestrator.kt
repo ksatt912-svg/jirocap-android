@@ -50,20 +50,36 @@ class PipelineOrchestrator(
     private val _progress = MutableStateFlow(PipelineProgress())
     val progress: StateFlow<PipelineProgress> = _progress.asStateFlow()
 
+    private var lastLoggedMsg: String = ""
+
     private fun report(step: Int, msg: String, pct: Int) {
         _progress.value = PipelineProgress(true, step, msg, pct, null)
         RenderForegroundService.updateProgress(context, msg, pct)
+        if (msg != lastLoggedMsg) {
+            lastLoggedMsg = msg
+            DiagnosticsLogger.info("Step $step", "$msg ($pct%)")
+        }
     }
 
     private fun finish(step: Int, msg: String) {
         _progress.value = PipelineProgress(false, step, msg, 100, null)
+        DiagnosticsLogger.success("Step $step", msg)
+        lastLoggedMsg = ""
         RenderForegroundService.stop(context)
     }
 
     private fun fail(step: Int, err: Throwable) {
         DiagnosticsLogger.error("Pipeline", err.message ?: "Pipeline failed", err)
+        lastLoggedMsg = ""
         _progress.value = PipelineProgress(false, step, err.message ?: "Error", 0, err.message)
         RenderForegroundService.stop(context)
+    }
+
+    fun clearError() {
+        val cur = _progress.value
+        if (!cur.isRunning && cur.error != null) {
+            _progress.value = cur.copy(error = null)
+        }
     }
 
     private fun projectDir(projectId: String): File =

@@ -599,28 +599,28 @@ class NaraTtsClient(private val context: Context) {
             "shoon" to NaraVoiceSpec(
                 voiceKey = "shoon",
                 profileId = "nara_shoon",
-                displayName = "♀ ရွှန်း (Shoon) · Nara Offline",
+                displayName = "ရွှန်း (Shoon) · Nara Offline",
                 gender = "female",
                 downloadUrl = "https://downloads.naraaudio.app/mini-v1/voices/shoon-e31d74e809b4129d976c261105a8f9faa7c4cf772738c66f34d0e9cd0e978ce4.nara"
             ),
             "thazin" to NaraVoiceSpec(
                 voiceKey = "thazin",
                 profileId = "nara_thazin",
-                displayName = "♀ သဇင် (Thazin) · Nara Offline",
+                displayName = "သဇင် (Thazin) · Nara Offline",
                 gender = "female",
                 downloadUrl = "https://downloads.naraaudio.app/mini-v1/voices/thazin-7a5ebd0fada86a1c603d644a1964b41602593a59d337ab2b5380fc26225854ea.nara"
             ),
             "ko-banyar" to NaraVoiceSpec(
                 voiceKey = "ko-banyar",
                 profileId = "nara_kobanyar",
-                displayName = "♂ ကိုဗညား (Ko Banyar) · Nara Offline",
+                displayName = "ကိုဗညား (Ko Banyar) · Nara Offline",
                 gender = "male",
                 downloadUrl = "https://downloads.naraaudio.app/mini-v1/voices/ko-banyar-dbddc4d0f17787ac4f29806d0c0a05317bc1560acaaf23f5fd56a25e65b31f73.nara"
             ),
             "htet-myat" to NaraVoiceSpec(
                 voiceKey = "htet-myat",
                 profileId = "nara_htetmyat",
-                displayName = "♂ ထက်မြတ် (Htet Myat) · Nara Offline",
+                displayName = "ထက်မြတ် (Htet Myat) · Nara Offline",
                 gender = "male",
                 downloadUrl = "https://downloads.naraaudio.app/mini-v1/voices/htet-myat-e8eb76f4f08e5f5863ecb0153e7bde346e54b3eb5478c37c08ce4eb0a773a919.nara"
             )

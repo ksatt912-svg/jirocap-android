@@ -379,8 +379,8 @@ fun InteractivePreviewStage(
                     )
                 }
 
-                // True-scale Delogo / Blur Boxes (down to 1.5% height) + Floating Outside Handles
-                val handleTouchPx = with(density) { 36.dp.toPx() }
+                // True-scale Delogo / Blur Boxes (down to 1.5% height) + Floating Outside 44dp Handles
+                val handleTouchPx = with(density) { 44.dp.toPx() }
                 val minHitHeightPx = with(density) { 28.dp.toPx() }
                 val labelHeightPx = with(density) { 18.dp.toPx() }
 
@@ -486,7 +486,7 @@ fun InteractivePreviewStage(
                         },
                         modifier = Modifier
                             .offset { IntOffset(delX, delY) }
-                            .size(36.dp)
+                            .size(44.dp)
                     ) {
                         Box(
                             modifier = Modifier
@@ -519,7 +519,7 @@ fun InteractivePreviewStage(
                     Box(
                         modifier = Modifier
                             .offset { IntOffset(resX, resY) }
-                            .size(36.dp)
+                            .size(44.dp)
                             .pointerInput("resize_${box.id}") {
                                 var curW = 0f
                                 var curH = 0f

@@ -26,14 +26,17 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -57,6 +60,7 @@ import com.jirocap.app.ui.i18n.JiroStrings
 fun HomeScreen(
     settings: AppSettings,
     projects: List<ProjectEntity>,
+    importingVideoName: String?,
     onToggleTheme: () -> Unit,
     onToggleLanguage: () -> Unit,
     onCreateProject: (WorkflowMode, Uri, String) -> Unit,
@@ -66,6 +70,7 @@ fun HomeScreen(
     val context = LocalContext.current
     val lang = settings.uiLanguage
     var pendingMode by remember { mutableStateOf(WorkflowMode.RECAP_TRANSLATE) }
+    var projectToDelete by remember { mutableStateOf<ProjectEntity?>(null) }
 
     val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
@@ -167,6 +172,31 @@ fun HomeScreen(
             }
         }
 
+        if (!importingVideoName.isNullOrBlank()) {
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = JiroStrings.pick(
+                                lang,
+                                "ဗီဒီယိုထည့်သွင်းနေသည်: $importingVideoName",
+                                "Importing video: $importingVideoName"
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                }
+            }
+        }
+
         item {
             Spacer(Modifier.height(4.dp))
             Text(
@@ -232,7 +262,7 @@ fun HomeScreen(
                                 )
                             }
                         }
-                        IconButton(onClick = { onDeleteProject(proj.id) }) {
+                        IconButton(onClick = { projectToDelete = proj }) {
                             Icon(Icons.Default.Delete, contentDescription = "Delete Project", tint = MaterialTheme.colorScheme.error)
                         }
                     }
@@ -241,6 +271,44 @@ fun HomeScreen(
         }
 
         item { Spacer(Modifier.height(20.dp)) }
+    }
+
+    val confirmProj = projectToDelete
+    if (confirmProj != null) {
+        AlertDialog(
+            onDismissRequest = { projectToDelete = null },
+            title = {
+                Text(JiroStrings.pick(lang, "Project ဖျက်မှာ သေချာပါသလား?", "Delete Project?"))
+            },
+            text = {
+                Text(
+                    JiroStrings.pick(
+                        lang,
+                        "\"${confirmProj.title}\" နှင့် ထုတ်ထားသည့် Script/Audio ဖိုင်များအားလုံး ဖျက်ပစ်ပါမည်။",
+                        "Delete \"${confirmProj.title}\" and all its scripts, TTS audio, and temporary files?"
+                    )
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteProject(confirmProj.id)
+                        projectToDelete = null
+                    }
+                ) {
+                    Text(
+                        JiroStrings.pick(lang, "ဖျက်မည်", "Delete"),
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { projectToDelete = null }) {
+                    Text(JiroStrings.pick(lang, "မဖျက်တော့ပါ", "Cancel"))
+                }
+            }
+        )
     }
 }
 
@@ -266,7 +334,7 @@ private fun WorkflowHeroCard(
                 Icon(icon, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimaryContainer)
                 Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimaryContainer)
             }
-            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.88f))
+            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onPrimaryContainer)
         }
     }
 }

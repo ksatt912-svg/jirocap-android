@@ -31,10 +31,17 @@ class JiroCapApp : Application() {
             if (existing.any { it.id == "nara_default" || it.voiceCode == "nara_mini" }) {
                 dao.deleteById("nara_default")
             }
+            val catalog = TtsOrchestrator.defaultVoiceCatalog()
+            val catalogById = catalog.associateBy { it.id }
             val existingIds = existing.map { it.id }.toSet()
-            val missing = TtsOrchestrator.defaultVoiceCatalog().filterNot { it.id in existingIds }
-            if (missing.isNotEmpty()) {
-                dao.upsertAll(missing)
+            val missing = catalog.filterNot { it.id in existingIds }
+            val renamed = existing.mapNotNull { cur ->
+                val fresh = catalogById[cur.id]
+                if (fresh != null && cur.displayName != fresh.displayName) cur.copy(displayName = fresh.displayName) else null
+            }
+            val toUpsert = missing + renamed
+            if (toUpsert.isNotEmpty()) {
+                dao.upsertAll(toUpsert)
             }
         }
     }

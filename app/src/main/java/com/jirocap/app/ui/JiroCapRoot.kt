@@ -33,6 +33,8 @@ fun JiroCapRoot(viewModel: MainViewModel) {
     val projects by viewModel.projects.collectAsState()
     val voices by viewModel.voiceProfiles.collectAsState()
     val banner by viewModel.statusBanner.collectAsState()
+    val importingVideoName by viewModel.importingVideoName.collectAsState()
+    val naraDownloadState by viewModel.naraDownloadState.collectAsState()
     val previewState by viewModel.voicePreviewState.collectAsState()
     val fetchedModels by viewModel.fetchedGeminiModels.collectAsState()
     val isFetchingModels by viewModel.isFetchingModels.collectAsState()
@@ -86,6 +88,7 @@ fun JiroCapRoot(viewModel: MainViewModel) {
                 0 -> HomeScreen(
                     settings = settings,
                     projects = projects,
+                    importingVideoName = importingVideoName,
                     onToggleTheme = { viewModel.updateSettings { it.copy(darkTheme = !it.darkTheme) } },
                     onToggleLanguage = {
                         viewModel.updateSettings { it.copy(uiLanguage = if (it.uiLanguage == "MY") "EN" else "MY") }
@@ -100,10 +103,12 @@ fun JiroCapRoot(viewModel: MainViewModel) {
                     voices = voices,
                     voxServerUrl = settings.voxCpmEndpointUrl,
                     previewState = previewState,
+                    naraDownloadState = naraDownloadState,
                     onPreviewVoice = { viewModel.previewVoice(it) },
                     onPlayVoxRef = { viewModel.playVoxReferenceClip(it) },
                     onStopPreview = { viewModel.stopVoicePreview() },
                     onDownloadNara = { viewModel.downloadNaraVoicePack(it) },
+                    onDismissNaraError = { viewModel.clearNaraDownloadError() },
                     onImportVoxRef = { id, uri -> viewModel.importVoxCpmReferenceUri(id, uri) }
                 )
                 3 -> SettingsScreen(
@@ -116,7 +121,8 @@ fun JiroCapRoot(viewModel: MainViewModel) {
                     onSaveSettings = { viewModel.saveSettingsExplicit(it) },
                     onTestGeminiKeys = { raw, model -> viewModel.testGeminiApiKeys(raw, model) },
                     onFetchAvailableModels = { raw -> viewModel.fetchAvailableGeminiModels(raw) },
-                    onClearCache = { viewModel.clearRenderCache() }
+                    onClearCache = { viewModel.clearRenderCache() },
+                    onCopiedLogs = { viewModel.showBanner("Logs copied to clipboard") }
                 )
             }
         }

@@ -76,6 +76,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
 
+    private val _importingVideoName = MutableStateFlow<String?>(null)
+    val importingVideoName: StateFlow<String?> = _importingVideoName.asStateFlow()
+
+    data class NaraDownloadState(
+        val activeVoiceKey: String? = null,
+        val percent: Int = 0,
+        val message: String? = null,
+        val error: String? = null
+    )
+
+    private val _naraDownloadState = MutableStateFlow(NaraDownloadState())
+    val naraDownloadState: StateFlow<NaraDownloadState> = _naraDownloadState.asStateFlow()
+
+    private var lastPipelineAction: (() -> Unit)? = null
+
     private val voicePreviewManager = VoicePreviewManager(app, viewModelScope)
     val voicePreviewState: StateFlow<VoicePreviewUiState> = voicePreviewManager.state
 
@@ -107,6 +122,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _statusBanner.value = null
     }
 
+    fun showBanner(message: String) {
+        _statusBanner.value = message
+    }
+
     fun seekPreviewTo(ms: Long) {
         _previewSeekMs.value = ms.coerceAtLeast(0L)
     }
@@ -117,6 +136,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun createProjectFromUri(mode: WorkflowMode, uri: Uri, displayName: String) {
         viewModelScope.launch(Dispatchers.IO) {
+            _importingVideoName.value = displayName
             try {
                 val id = UUID.randomUUID().toString()
                 val dir = File(app.filesDir, "projects/$id").apply { mkdirs() }
@@ -164,6 +184,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (t: Throwable) {
                 _statusBanner.value = "Video import failed: ${t.message}"
                 DiagnosticsLogger.error("Import", "Video import failed", t)
+            } finally {
+                _importingVideoName.value = null
             }
         }
     }
@@ -283,38 +305,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun downloadNaraVoicePack(voiceKey: String) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                _statusBanner.value = "Downloading Nara Offline pack..."
+                _naraDownloadState.value = NaraDownloadState(
+                    activeVoiceKey = voiceKey,
+                    percent = 1,
+                    message = "Preparing $voiceKey download...",
+                    error = null
+                )
                 val client = NaraTtsClient(app)
                 client.ensureModelDownloaded(voiceKey) { pct, msg ->
-                    _statusBanner.value = "$msg ($pct%)"
+                    _naraDownloadState.value = NaraDownloadState(
+                        activeVoiceKey = voiceKey,
+                        percent = pct.coerceIn(0, 100),
+                        message = msg,
+                        error = null
+                    )
                 }
                 val current = db.voiceProfileDao().getAll().firstOrNull { it.voiceCode == voiceKey }
                 if (current != null) db.voiceProfileDao().upsert(current.copy(isDownloaded = true))
-                _statusBanner.value = "Nara Offline ready"
+                _naraDownloadState.value = NaraDownloadState()
+                _statusBanner.value = "Nara Offline ready ($voiceKey)"
             } catch (t: Throwable) {
-                _statusBanner.value = "Nara download error: ${t.message}"
+                DiagnosticsLogger.error("NaraTTS", "Download failed ($voiceKey)", t)
+                _naraDownloadState.value = NaraDownloadState(
+                    activeVoiceKey = voiceKey,
+                    percent = 0,
+                    message = null,
+                    error = t.message ?: "Nara download failed"
+                )
             }
         }
     }
 
+    fun clearNaraDownloadError() {
+        _naraDownloadState.value = NaraDownloadState()
+    }
+
     fun runExtract(useOcr: Boolean, lang: OcrScriptLanguage = OcrScriptLanguage.CHINESE) {
         val pid = _selectedProjectId.value ?: return
+        lastPipelineAction = { runExtract(useOcr, lang) }
         viewModelScope.launch { orchestrator.runExtractAudioOrOcr(pid, useOcr, lang) }
     }
 
     fun runScript(forceReanalyze: Boolean = false) {
         val pid = _selectedProjectId.value ?: return
+        lastPipelineAction = { runScript(forceReanalyze) }
         viewModelScope.launch { orchestrator.runScriptGeneration(pid, forceReanalyze) }
     }
 
     fun runVoice() {
         val pid = _selectedProjectId.value ?: return
+        lastPipelineAction = { runVoice() }
         viewModelScope.launch { orchestrator.runVoiceSynthesis(pid) }
     }
 
     fun runRender() {
         val pid = _selectedProjectId.value ?: return
+        lastPipelineAction = { runRender() }
         viewModelScope.launch { orchestrator.runRenderAndExport(pid, saveToGallery = true) }
+    }
+
+    fun dismissPipelineError() {
+        orchestrator.clearError()
+    }
+
+    fun retryLastPipelineAction() {
+        orchestrator.clearError()
+        lastPipelineAction?.invoke()
     }
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {

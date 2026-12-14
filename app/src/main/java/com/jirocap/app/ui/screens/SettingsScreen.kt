@@ -19,12 +19,15 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Verified
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -40,15 +43,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.jirocap.app.data.local.LlmProviderType
 import com.jirocap.app.data.settings.AppSettings
 import com.jirocap.app.engine.ai.FetchedGeminiModels
 import com.jirocap.app.engine.ai.GeminiModelCatalog
 import com.jirocap.app.engine.ai.KeyTestSummary
+import com.jirocap.app.ui.components.DiagnosticsLogBox
 import com.jirocap.app.ui.i18n.JiroStrings
+import com.jirocap.app.ui.theme.JiroColors
+import com.jirocap.app.ui.theme.LocalJiroDarkTheme
 import com.jirocap.app.util.DiagnosticsLogger
 
 @Composable
@@ -62,20 +69,30 @@ fun SettingsScreen(
     onSaveSettings: (AppSettings) -> Unit,
     onTestGeminiKeys: (rawKeys: String, textModel: String) -> Unit,
     onFetchAvailableModels: (rawKeys: String) -> Unit,
-    onClearCache: () -> Unit
+    onClearCache: () -> Unit,
+    onCopiedLogs: () -> Unit
 ) {
     val lang = settings.uiLanguage
+    val darkTheme = LocalJiroDarkTheme.current
     val logs by DiagnosticsLogger.logs.collectAsState()
 
-    // Local editable draft so typing many keys never stutters against async DataStore writes
     var draft by remember { mutableStateOf(settings) }
     LaunchedEffect(settings) {
         draft = settings
     }
 
+    var showGeminiKeys by remember { mutableStateOf(false) }
+    var showProviderKeys by remember { mutableStateOf(false) }
+
     val draftKeyCount = remember(draft.geminiKeysRaw) { draft.geminiKeyList().size }
     val savedKeyCount = remember(settings.geminiKeysRaw) { settings.geminiKeyList().size }
     val hasUnsavedChanges = draft != settings
+
+    val successTextColor = JiroColors.successText(darkTheme)
+    val successBgColor = JiroColors.successContainer(darkTheme)
+    val warningTextColor = JiroColors.warningText(darkTheme)
+    val warningBgColor = JiroColors.warningContainer(darkTheme)
+    val errorBgColor = JiroColors.errorContainer(darkTheme)
 
     val textModelChoices = remember(fetchedModels) {
         val base = GeminiModelCatalog.curatedTextModels.map { it.id to it.label }.toMutableList()
@@ -112,9 +129,8 @@ fun SettingsScreen(
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold
             )
-            // Clear Save Status Badge
             Surface(
-                color = if (hasUnsavedChanges) Color(0x33F59E0B) else Color(0x3310B981),
+                color = if (hasUnsavedChanges) warningBgColor else successBgColor,
                 shape = RoundedCornerShape(20.dp)
             ) {
                 Row(
@@ -126,7 +142,7 @@ fun SettingsScreen(
                         Icon(
                             Icons.Default.CheckCircle,
                             contentDescription = "Saved",
-                            tint = Color(0xFF10B981),
+                            tint = successTextColor,
                             modifier = Modifier.size(14.dp)
                         )
                     }
@@ -134,11 +150,11 @@ fun SettingsScreen(
                         text = if (hasUnsavedChanges) {
                             JiroStrings.pick(lang, "မသိမ်းရသေးပါ ($draftKeyCount keys)", "Unsaved ($draftKeyCount keys)")
                         } else {
-                            JiroStrings.pick(lang, "Saved ✓ ($savedKeyCount keys)", "Saved ✓ ($savedKeyCount keys)")
+                            JiroStrings.pick(lang, "Saved ($savedKeyCount keys)", "Saved ($savedKeyCount keys)")
                         },
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = if (hasUnsavedChanges) Color(0xFFF59E0B) else Color(0xFF10B981)
+                        color = if (hasUnsavedChanges) warningTextColor else successTextColor
                     )
                 }
             }
@@ -150,14 +166,30 @@ fun SettingsScreen(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    JiroStrings.pick(
-                        lang,
-                        "Gemini API Keys (အကန့်အသတ်မရှိ · တစ်ကြောင်းတစ်ခု Auto-Rotate)",
-                        "Gemini API Keys (Unlimited · One per line · Auto-Rotate)"
-                    ),
-                    fontWeight = FontWeight.SemiBold
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        JiroStrings.pick(
+                            lang,
+                            "Gemini API Keys (Unlimited · Auto-Rotate)",
+                            "Gemini API Keys (Unlimited · Auto-Rotate)"
+                        ),
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = { showGeminiKeys = !showGeminiKeys },
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (showGeminiKeys) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = if (showGeminiKeys) "Hide Keys" else "Show Keys"
+                        )
+                    }
+                }
                 OutlinedTextField(
                     value = draft.geminiKeysRaw,
                     onValueChange = { v -> draft = draft.copy(geminiKeysRaw = v) },
@@ -170,12 +202,12 @@ fun SettingsScreen(
                             )
                         )
                     },
+                    visualTransformation = if (showGeminiKeys) VisualTransformation.None else PasswordVisualTransformation(),
                     minLines = 3,
                     maxLines = 6,
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                // Explicit Save + Test Key Buttons
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -210,11 +242,11 @@ fun SettingsScreen(
                     Text(
                         text = JiroStrings.pick(
                             lang,
-                            "✓ API Key $savedKeyCount ခုနှင့် Model ဆက်တင်များ သိမ်းပြီးပါပြီ (Cooldown ရှင်းပြီး)",
-                            "✓ Saved $savedKeyCount API key(s) & model preferences (cooldowns reset)"
+                            "API Key $savedKeyCount ခုနှင့် Model ဆက်တင်များ သိမ်းပြီးပါပြီ (Cooldown ရှင်းပြီး)",
+                            "Saved $savedKeyCount API key(s) & model preferences (cooldowns reset)"
                         ),
                         style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFF10B981)
+                        color = successTextColor
                     )
                 }
 
@@ -222,18 +254,17 @@ fun SettingsScreen(
                     Text(
                         text = keyTestSummary.detail,
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (keyTestSummary.success) Color(0xFF10B981) else MaterialTheme.colorScheme.error,
+                        color = if (keyTestSummary.success) successTextColor else MaterialTheme.colorScheme.error,
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(
-                                if (keyTestSummary.success) Color(0x1F10B981) else Color(0x1FEF4444),
+                                if (keyTestSummary.success) successBgColor else errorBgColor,
                                 RoundedCornerShape(8.dp)
                             )
                             .padding(8.dp)
                     )
                 }
 
-                // Fetch Available Models Button
                 OutlinedButton(
                     onClick = {
                         onSaveSettings(draft)
@@ -257,7 +288,6 @@ fun SettingsScreen(
                     )
                 }
 
-                // Text / Multimodal Model Selectable Chips + Manual Field
                 Text(
                     JiroStrings.pick(lang, "Gemini Text / Multimodal Model ရွေးပါ", "Gemini Text / Multimodal Model"),
                     style = MaterialTheme.typography.labelLarge,
@@ -288,7 +318,6 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                // Fallback Text Model Field
                 OutlinedTextField(
                     value = draft.geminiFallbackModel,
                     onValueChange = { v -> draft = draft.copy(geminiFallbackModel = v) },
@@ -297,7 +326,6 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                // Gemini TTS Model Selectable Chips + Manual Field
                 Text(
                     JiroStrings.pick(lang, "Gemini TTS Model ရွေးပါ", "Gemini TTS Model"),
                     style = MaterialTheme.typography.labelLarge,
@@ -336,7 +364,22 @@ fun SettingsScreen(
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("LLM, Whisper & VoxCPM2 Providers", fontWeight = FontWeight.SemiBold)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("LLM, Whisper & VoxCPM2 Providers", fontWeight = FontWeight.SemiBold)
+                    IconButton(
+                        onClick = { showProviderKeys = !showProviderKeys },
+                        modifier = Modifier.size(44.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (showProviderKeys) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = if (showProviderKeys) "Hide Provider Keys" else "Show Provider Keys"
+                        )
+                    }
+                }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -354,10 +397,12 @@ fun SettingsScreen(
                         )
                     }
                 }
+                val keyTransform = if (showProviderKeys) VisualTransformation.None else PasswordVisualTransformation()
                 OutlinedTextField(
                     value = draft.groqApiKey,
                     onValueChange = { v -> draft = draft.copy(groqApiKey = v) },
                     label = { Text("Groq API Key (Fast Whisper + LLM)") },
+                    visualTransformation = keyTransform,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -365,6 +410,7 @@ fun SettingsScreen(
                     value = draft.deepSeekApiKey,
                     onValueChange = { v -> draft = draft.copy(deepSeekApiKey = v) },
                     label = { Text("DeepSeek API Key") },
+                    visualTransformation = keyTransform,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -372,6 +418,7 @@ fun SettingsScreen(
                     value = draft.openRouterApiKey,
                     onValueChange = { v -> draft = draft.copy(openRouterApiKey = v) },
                     label = { Text("OpenRouter API Key") },
+                    visualTransformation = keyTransform,
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -434,29 +481,15 @@ fun SettingsScreen(
             }
         }
 
-        // Diagnostics Log Card
-        Card(
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("Diagnostics Log (${logs.size})", fontWeight = FontWeight.SemiBold)
-                    OutlinedButton(onClick = { DiagnosticsLogger.clear() }) { Text("Clear") }
-                }
-                if (logs.isEmpty()) {
-                    Text("No log entries yet.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                } else {
-                    logs.takeLast(20).forEach { line ->
-                        Text(line, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            }
-        }
+        // Full Live Diagnostics Log Box with Copy & Clear
+        DiagnosticsLogBox(
+            lang = lang,
+            logs = logs,
+            collapsible = false,
+            initiallyExpanded = true,
+            maxHeightDp = 260,
+            onCopied = onCopiedLogs
+        )
         Spacer(Modifier.height(20.dp))
     }
 }

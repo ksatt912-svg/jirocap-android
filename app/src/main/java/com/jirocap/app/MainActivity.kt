@@ -7,11 +7,16 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 import com.jirocap.app.ui.JiroCapRoot
 import com.jirocap.app.ui.MainViewModel
 import com.jirocap.app.ui.theme.JiroCapTheme
+import com.jirocap.app.ui.theme.JiroColors
 
 class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
@@ -25,6 +30,23 @@ class MainActivity : ComponentActivity() {
         requestInitialPermissions()
         setContent {
             val settings by viewModel.settings.collectAsState()
+            val view = LocalView.current
+            if (!view.isInEditMode) {
+                SideEffect {
+                    val barColor = if (settings.darkTheme) {
+                        JiroColors.MidnightCanvas.toArgb()
+                    } else {
+                        JiroColors.LightCanvas.toArgb()
+                    }
+                    @Suppress("DEPRECATION")
+                    window.statusBarColor = barColor
+                    @Suppress("DEPRECATION")
+                    window.navigationBarColor = barColor
+                    val controller = WindowCompat.getInsetsController(window, view)
+                    controller.isAppearanceLightStatusBars = !settings.darkTheme
+                    controller.isAppearanceLightNavigationBars = !settings.darkTheme
+                }
+            }
             JiroCapTheme(darkTheme = settings.darkTheme) {
                 JiroCapRoot(viewModel = viewModel)
             }
