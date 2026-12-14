@@ -1,0 +1,3 @@
+-keepattributes Signature,*Annotation*,EnclosingMethod,InnerClasses
+-keep class com.jirocap.app.data.local.** { *; }
+-keep class ai.onnxruntime.** { *; }
