@@ -1,0 +1,213 @@
+package com.jirocap.app.engine.ai
+
+import com.google.gson.Gson
+import com.google.gson.JsonArray
+import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import com.jirocap.app.data.local.LlmProviderType
+import com.jirocap.app.data.settings.AppSettings
+import com.jirocap.app.util.DiagnosticsLogger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+
+data class InlineMediaPart(
+    val mimeType: String,
+    val base64Data: String
+)
+
+object LlmTranslationEngine {
+    private val gson = Gson()
+    private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    suspend fun generateText(
+        prompt: String,
+        settings: AppSettings,
+        mediaParts: List<InlineMediaPart> = emptyList(),
+        requireGemini: Boolean = false
+    ): String = withContext(Dispatchers.IO) {
+        val provider = if (requireGemini || mediaParts.isNotEmpty()) {
+            LlmProviderType.GEMINI
+        } else {
+            LlmProviderType.fromId(settings.preferredLlmProvider)
+        }
+        when (provider) {
+            LlmProviderType.GEMINI -> callGeminiWithRotation(prompt, settings, mediaParts)
+            LlmProviderType.DEEPSEEK -> callOpenAiCompatible(
+                endpoint = "https://api.deepseek.com/chat/completions",
+                apiKey = settings.deepSeekApiKey,
+                model = "deepseek-chat",
+                prompt = prompt
+            )
+            LlmProviderType.OPENROUTER -> callOpenAiCompatible(
+                endpoint = "https://openrouter.ai/api/v1/chat/completions",
+                apiKey = settings.openRouterApiKey,
+                model = settings.openRouterModel.ifBlank { "google/gemini-2.5-flash" },
+                prompt = prompt
+            )
+            LlmProviderType.GROQ -> callOpenAiCompatible(
+                endpoint = "https://api.groq.com/openai/v1/chat/completions",
+                apiKey = settings.groqApiKey,
+                model = "llama-3.3-70b-versatile",
+                prompt = prompt
+            )
+        }
+    }
+
+    private suspend fun callGeminiWithRotation(
+        prompt: String,
+        settings: AppSettings,
+        mediaParts: List<InlineMediaPart>
+    ): String {
+        val keys = settings.geminiKeyList()
+        require(keys.isNotEmpty()) { "Gemini API Key မရှိပါ။ Settings ထဲမှာ Key ထည့်ပါ။" }
+        val models = listOf(settings.geminiTextModel, settings.geminiFallbackModel)
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+
+        var lastError: Throwable? = null
+        val maxAttempts = (keys.size * models.size).coerceAtMost(12)
+        repeat(maxAttempts) { attempt ->
+            val key = ApiKeyRotator.pickNextKey(keys) ?: keys[attempt % keys.size]
+            val model = models[(attempt / keys.size) % models.size]
+            try {
+                return callGeminiSingle(key, model, prompt, mediaParts)
+            } catch (t: Throwable) {
+                lastError = t
+                val msg = t.message.orEmpty()
+                if (msg.contains("429") || msg.contains("RESOURCE_EXHAUSTED")) {
+                    ApiKeyRotator.markRateLimited(key)
+                    DiagnosticsLogger.log("Gemini", "Key rate limited (429), rotating to next key")
+                    delay(400L)
+                } else if (msg.contains("401") || msg.contains("403") || msg.contains("API_KEY_INVALID")) {
+                    ApiKeyRotator.markInvalid(key)
+                    DiagnosticsLogger.log("Gemini", "Key rejected ($msg), skipping")
+                } else {
+                    delay(600L)
+                }
+            }
+        }
+        throw IllegalStateException("Gemini API ခေါ်မရပါ: ${lastError?.message ?: "unknown error"}", lastError)
+    }
+
+    private fun callGeminiSingle(
+        apiKey: String,
+        model: String,
+        prompt: String,
+        mediaParts: List<InlineMediaPart>
+    ): String {
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
+        val parts = JsonArray()
+        mediaParts.forEach { media ->
+            val inlineObj = JsonObject().apply {
+                addProperty("mime_type", media.mimeType)
+                addProperty("data", media.base64Data)
+            }
+            parts.add(JsonObject().apply { add("inline_data", inlineObj) })
+        }
+        parts.add(JsonObject().apply { addProperty("text", prompt) })
+
+        val payload = JsonObject().apply {
+            add("contents", JsonArray().apply {
+                add(JsonObject().apply {
+                    addProperty("role", "user")
+                    add("parts", parts)
+                })
+            })
+            add("generationConfig", JsonObject().apply {
+                addProperty("temperature", 0.35)
+                addProperty("responseMimeType", "application/json")
+            })
+        }
+
+        val req = Request.Builder()
+            .url(url)
+            .post(gson.toJson(payload).toRequestBody(jsonMedia))
+            .build()
+        HttpClientProvider.defaultClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("HTTP ${resp.code}: ${body.take(260)}")
+            }
+            val root = JsonParser.parseString(body).asJsonObject
+            val candidates = root.getAsJsonArray("candidates")
+                ?: throw IllegalStateException("Gemini candidates empty")
+            val firstParts = candidates[0].asJsonObject
+                .getAsJsonObject("content")
+                .getAsJsonArray("parts")
+            return buildString {
+                firstParts.forEach { el ->
+                    el.asJsonObject.get("text")?.asString?.let { append(it) }
+                }
+            }.trim()
+        }
+    }
+
+    private fun callOpenAiCompatible(
+        endpoint: String,
+        apiKey: String,
+        model: String,
+        prompt: String
+    ): String {
+        require(apiKey.isNotBlank()) { "API key missing for $endpoint" }
+        val payload = JsonObject().apply {
+            addProperty("model", model)
+            addProperty("temperature", 0.35)
+            add("messages", JsonArray().apply {
+                add(JsonObject().apply {
+                    addProperty("role", "user")
+                    addProperty("content", prompt)
+                })
+            })
+        }
+        val req = Request.Builder()
+            .url(endpoint)
+            .addHeader("Authorization", "Bearer $apiKey")
+            .post(gson.toJson(payload).toRequestBody(jsonMedia))
+            .build()
+        HttpClientProvider.defaultClient.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("HTTP ${resp.code}: ${body.take(260)}")
+            }
+            val root = JsonParser.parseString(body).asJsonObject
+            return root.getAsJsonArray("choices")[0].asJsonObject
+                .getAsJsonObject("message")
+                .get("content").asString.trim()
+        }
+    }
+
+    fun parseIdTextItemsJson(rawJson: String): Map<Int, String> {
+        val cleaned = extractJsonBlock(rawJson)
+        val root = JsonParser.parseString(cleaned).asJsonObject
+        val arr = root.getAsJsonArray("items") ?: return emptyMap()
+        val out = LinkedHashMap<Int, String>()
+        for (el in arr) {
+            if (!el.isJsonObject) continue
+            val o = el.asJsonObject
+            val id = o.get("id")?.takeIf { it.isJsonPrimitive }?.asInt ?: continue
+            val text = o.get("text")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
+            out[id] = text
+        }
+        return out
+    }
+
+    fun extractJsonBlock(raw: String): String {
+        val trimmed = raw.trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        val start = trimmed.indexOf('{')
+        val end = trimmed.lastIndexOf('}')
+        if (start >= 0 && end > start) return trimmed.substring(start, end + 1)
+        val arrStart = trimmed.indexOf('[')
+        val arrEnd = trimmed.lastIndexOf(']')
+        if (arrStart >= 0 && arrEnd > arrStart) return trimmed.substring(arrStart, arrEnd + 1)
+        return trimmed
+    }
+}
