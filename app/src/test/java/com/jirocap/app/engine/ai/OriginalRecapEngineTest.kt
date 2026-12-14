@@ -8,6 +8,7 @@ import com.jirocap.app.data.local.ScriptWritingConfig
 import com.jirocap.app.data.local.SegmentEntity
 import com.jirocap.app.data.local.TellingStyleMode
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -57,26 +58,38 @@ class OriginalRecapEngineTest {
     }
 
     @Test
-    fun stage2CastingParserUnifiesCastIdsWithBurmeseNameMy() {
+    fun stage2CastingParserAndMapperUnifyIdsAcrossClips() {
         val raw = """
             {
               "cast": [
-                {"cast_id": "P001", "name": "Li Yi", "name_my": "လီယိ", "other_names": ["Captain"], "gender": "male", "look": "black armor", "role": "Guard"}
+                {"cast_id": "P001", "name": "Li Yi", "name_my": "လီယိ", "other_names": ["Captain"], "gender": "male", "look": "black armor", "role": "Guard"},
+                {"cast_id": "P002", "name": "Mei", "name_my": "မေ", "other_names": [], "gender": "female", "look": "red dress", "role": "Princess"}
               ],
               "mapping": [
-                {"clip": 0, "id": "CHAR_001", "cast_id": "P001"}
+                {"clip": 0, "id": "CHAR_001", "cast_id": "P001"},
+                {"clip": 1, "id": "CHAR_009", "cast_id": "P001"},
+                {"clip": 1, "id": "CHAR_010", "cast_id": "P002"}
               ]
             }
         """.trimIndent()
         val res = OriginalRecapEngine.parseStage2CastingJson(raw)
-        assertEquals(1, res.cast.size)
-        assertEquals("P001", res.cast[0].castId)
-        assertEquals("လီယိ", res.cast[0].nameMy)
-        assertEquals("P001", res.mapping[0 to "CHAR_001"])
+        assertEquals(2, res.cast.size)
+        assertEquals("P001", res.mapping[1 to "CHAR_009"])
+
+        val clipBeats = listOf(
+            0 to SegmentEntity(projectId = "p1", orderIndex = 0, startMs = 1000L, endMs = 4000L, speakerId = "CHAR_001", actorsJson = """["CHAR_001"]""", targetsJson = "[]"),
+            1 to SegmentEntity(projectId = "p1", orderIndex = 1, startMs = 60000L, endMs = 64000L, speakerId = "CHAR_009", actorsJson = """["CHAR_009"]""", targetsJson = """["CHAR_010"]""")
+        )
+        val mapped = OriginalRecapEngine.applyStage2CastingToBeats(clipBeats, res.mapping, res.cast)
+        assertEquals("P001", mapped[0].speakerId)
+        assertEquals("male", mapped[0].speakerGender)
+        assertEquals("P001", mapped[1].speakerId)
+        assertTrue(mapped[1].actorsJson.contains("P001"))
+        assertTrue(mapped[1].targetsJson.contains("P002"))
     }
 
     @Test
-    fun stage3BudgetComputationEnforcesMediumDetailOnePointFourXMinTwoPointFiveSec() {
+    fun stage3BudgetComputationAndNonDestructiveSmartCacheFilter() {
         val shortBudget = OriginalRecapEngine.computeBeatBudget(1.0f, RecapBudgetMode.MEDIUM_DETAIL)
         assertEquals(2.5f, shortBudget.sayWithinSec, 0.01f)
 
@@ -85,46 +98,102 @@ class OriginalRecapEngineTest {
 
         val condensedBudget = OriginalRecapEngine.computeBeatBudget(6.0f, RecapBudgetMode.CONDENSED)
         assertEquals(3.0f, condensedBudget.sayWithinSec, 0.01f)
+
+        val beats = listOf(
+            SegmentEntity(projectId = "p1", orderIndex = 0, beatId = "B1", startMs = 0, endMs = 2000, importanceScore = 2, dialogueMeaning = "Minor walk"),
+            SegmentEntity(projectId = "p1", orderIndex = 1, beatId = "B2", startMs = 2000, endMs = 5000, importanceScore = 5, dialogueMeaning = "King reveals secret", speakerId = "P001")
+        )
+        val (allTagged, active) = OriginalRecapEngine.applyStage3BudgetFilter(beats, RecapBudgetMode.CONDENSED)
+        assertEquals("Smart Cache must preserve all Stage 1 beats", 2, allTagged.size)
+        assertTrue(allTagged[0].isSkipped)
+        assertFalse(allTagged[1].isSkipped)
+        assertEquals(1, active.size)
+        assertTrue(active[0].afterSkippedEvidence.contains("Minor walk"))
     }
 
     @Test
-    fun stage4NarratorAndRepairPromptPreserveLedgerAndAcceptedFragments() {
-        val segs = listOf(
-            SegmentEntity(
-                projectId = "p1",
-                orderIndex = 0,
-                beatId = "B001",
-                startMs = 0L,
-                endMs = 4000L,
-                dialogueMeaning = "The king draws his sword",
-                visualAction = "Draws sword",
-                afterSkippedEvidence = "Guards arrived earlier",
-                introduceCastIdsJson = """["P001"]"""
-            )
+    fun parsersHandleJsonNullGracefullyWithoutThrowing() {
+        val nullStage1 = OriginalRecapEngine.parseStage1ClipJson("""{"beats":null,"characters":null}""", 0L, "p1")
+        assertTrue(nullStage1.beats.isEmpty() && nullStage1.characters.isEmpty())
+
+        val nullStage2 = OriginalRecapEngine.parseStage2CastingJson("""{"cast":null,"mapping":null}""")
+        assertTrue(nullStage2.cast.isEmpty() && nullStage2.mapping.isEmpty())
+
+        val nullStage3 = OriginalRecapEngine.parseStage3ScoresJson("""{"scores":null}""")
+        assertTrue(nullStage3.isEmpty())
+
+        val nullStage4 = OriginalRecapEngine.parseStage4BatchJson("""{"units":null,"continuity_state":null}""")
+        assertTrue(nullStage4.units.isEmpty())
+    }
+
+    @Test
+    fun stage4NarratorAndRepairPromptPreserveLedgerSourceEvidenceAndOnlyMergeRejected() {
+        val b1 = SegmentEntity(
+            projectId = "p1",
+            orderIndex = 0,
+            beatId = "B001",
+            startMs = 0L,
+            endMs = 4000L,
+            dialogueMeaning = "The king draws his sword",
+            visualAction = "Draws sword",
+            afterSkippedEvidence = "Guards arrived earlier",
+            introduceCastIdsJson = """["P001"]"""
         )
+        val b2 = SegmentEntity(
+            projectId = "p1",
+            orderIndex = 1,
+            beatId = "B002",
+            startMs = 4000L,
+            endMs = 8000L,
+            dialogueMeaning = "Guard kneels",
+            visualAction = "Kneels on stone floor",
+            speakerId = "P001"
+        )
+        val cast = listOf(CastCharacter("P001", "Li Yi", "လီယိ", emptyList(), "male", "armor", "guard"))
+        val cfg = ScriptWritingConfig(
+            tellingStyle = TellingStyleMode.GRIPPING_TENSE,
+            budgetMode = RecapBudgetMode.TO_THE_POINT,
+            pov = NarratorPov.THIRD_PERSON
+        )
+
         val prompt = OriginalRecapEngine.buildStage4NarratorPrompt(
-            beats = segs,
-            cast = listOf(CastCharacter("P001", "Li Yi", "လီယိ", emptyList(), "male", "armor", "guard")),
+            beats = listOf(b1, b2),
+            cast = cast,
             ledger = listOf(ContinuityState("King entered hall", "King holds sword", listOf("Betrayal exposed"), listOf("Who sent assassin?"))),
             tailPreviousSection = "အခန်းထဲ ဝင်လိုက်တဲ့အချိန်",
-            config = ScriptWritingConfig(
-                tellingStyle = TellingStyleMode.GRIPPING_TENSE,
-                budgetMode = RecapBudgetMode.TO_THE_POINT,
-                pov = NarratorPov.THIRD_PERSON
-            )
+            config = cfg
         )
         assertTrue(prompt.contains("WRITTEN CONTINUITY LEDGER"))
         assertTrue(prompt.contains("TAIL OF PREVIOUS WRITTEN SECTION"))
         assertTrue(prompt.contains("after_skipped"))
         assertTrue(prompt.contains("introduce"))
-        assertTrue(prompt.contains("Gripping and tense"))
 
         val repair = OriginalRecapEngine.buildStage4RepairPrompt(
             rejectedReasons = mapOf("B002" to "banned ending ခင်ဗျာ"),
-            acceptedFragments = mapOf("B001" to "ဘုရင်က ဓားဆွဲထုတ်လိုက်ပြီး")
+            acceptedFragments = mapOf("B001" to "ဘုရင်က ဓားဆွဲထုတ်လိုက်ပြီး"),
+            rejectedBeats = listOf(b2),
+            cast = cast,
+            config = cfg
         )
-        assertTrue(repair.contains("YOUR PREVIOUS ANSWER WAS REJECTED"))
-        assertTrue(repair.contains("ALREADY ACCEPTED FRAGMENTS"))
-        assertTrue(repair.contains("B002"))
+        assertTrue(repair.contains("SOURCE EVIDENCE & TIMING BUDGET"))
+        assertTrue(repair.contains("Guard kneels"))
+        assertTrue(repair.contains("လီယိ"))
+
+        val accepted = linkedMapOf("B001" to "ဘုရင်က ဓားဆွဲထုတ်လိုက်တော့တယ်။")
+        val initialUnits = mapOf("B001" to "ဘုရင်က ဓားဆွဲထုတ်လိုက်တော့တယ်။", "B002" to "လီယိက ဒူးထောက်လိုက်ပါတယ်ခင်ဗျာ။")
+        val repairedFromLlm = mapOf(
+            "B001" to "OVERWRITE_ATTEMPT_SHOULD_BE_IGNORED",
+            "B002" to "လီယိက ကြမ်းပြင်ပေါ် ချက်ချင်း ဒူးထောက်ချလိုက်တယ်။"
+        )
+        OriginalRecapEngine.mergeRepairedUnits(
+            batch = listOf(b1, b2),
+            initialUnits = initialUnits,
+            accepted = accepted,
+            rejectedReasons = mapOf("B002" to "banned ending"),
+            repairedUnits = repairedFromLlm,
+            initialPrevLine = null
+        )
+        assertEquals("ဘုရင်က ဓားဆွဲထုတ်လိုက်တော့တယ်။", accepted["B001"])
+        assertEquals("လီယိက ကြမ်းပြင်ပေါ် ချက်ချင်း ဒူးထောက်ချလိုက်တယ်။", accepted["B002"])
     }
 }

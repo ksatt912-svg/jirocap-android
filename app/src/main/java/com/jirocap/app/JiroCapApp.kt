@@ -26,8 +26,15 @@ class JiroCapApp : Application() {
         orchestrator = PipelineOrchestrator(this, database, settingsStore)
 
         appScope.launch {
-            if (database.voiceProfileDao().getAll().isEmpty()) {
-                database.voiceProfileDao().upsertAll(TtsOrchestrator.defaultVoiceCatalog())
+            val dao = database.voiceProfileDao()
+            val existing = dao.getAll()
+            if (existing.any { it.id == "nara_default" || it.voiceCode == "nara_mini" }) {
+                dao.deleteById("nara_default")
+            }
+            val existingIds = existing.map { it.id }.toSet()
+            val missing = TtsOrchestrator.defaultVoiceCatalog().filterNot { it.id in existingIds }
+            if (missing.isNotEmpty()) {
+                dao.upsertAll(missing)
             }
         }
     }

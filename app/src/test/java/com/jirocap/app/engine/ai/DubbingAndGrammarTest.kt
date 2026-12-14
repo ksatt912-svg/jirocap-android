@@ -16,8 +16,20 @@ class DubbingAndGrammarTest {
         val badAudience = BurmeseGrammarAuditor.auditRecapLine("သူက ဓားဆွဲထုတ်လိုက်ပါတယ်ခင်ဗျာ။")
         assertTrue(badAudience.any { it.contains("audience-address") })
 
+        val badInternalAudience = BurmeseGrammarAuditor.auditRecapLine("အဲ့ဒါ ကြောက်စရာကောင်းတယ်နော်။ နောက်တော့ သူ ထွက်ပြေးသွားတယ်။")
+        assertTrue("Must catch sentence-internal audience particle", badInternalAudience.any { it.contains("audience-address") })
+
         val badLiterary = BurmeseGrammarAuditor.auditRecapLine("ထို့နောက် သူသည် အိမ်ပြန်သွားခဲ့သည်။")
         assertTrue(badLiterary.any { it.contains("literary") })
+
+        val badStandaloneThee = BurmeseGrammarAuditor.auditRecapLine("သူသည် အခန်းထဲ ဝင်သွားတယ်။")
+        assertTrue("Must catch standalone literary သည်", badStandaloneThee.any { it.contains("literary") })
+
+        val badStandaloneHto = BurmeseGrammarAuditor.auditRecapLine("ထိုလူက တံခါးပိတ်လိုက်တယ်။")
+        assertTrue("Must catch standalone literary ထို", badStandaloneHto.any { it.contains("literary") })
+
+        val goodSitDown = BurmeseGrammarAuditor.auditRecapLine("သူက ထိုင်ခုံမှာ ဝင်ထိုင်ပြီး စကားစပြောလိုက်တယ်။")
+        assertTrue("Must NOT false-positive on ထိုင် (sit): $goodSitDown", goodSitDown.isEmpty())
 
         val badMeta = BurmeseGrammarAuditor.auditRecapLine("ဒီမြင်ကွင်းမှာ ဘုရင်ကြီးကို ပြထားပါတယ်။")
         assertTrue(badMeta.any { it.contains("camera") })
@@ -35,22 +47,25 @@ class DubbingAndGrammarTest {
     }
 
     @Test
-    fun dubbingPronounAuditorCatchesGenderLeakAndAllowsValidLines() {
+    fun dubbingPronounAuditorCatchesGenderLeakWithoutFalsePositivesOnNormalWords() {
         val maleBad = BurmeseGrammarAuditor.auditDubbingPronouns("ရှင် ဘာလို့ ဒီကိုလာတာလဲ", "male")
         assertFalse(maleBad.isEmpty())
 
         val femaleBad = BurmeseGrammarAuditor.auditDubbingPronouns("ကျွန်တော် မသိဘူး ခင်ဗျား", "female")
         assertFalse(femaleBad.isEmpty())
 
-        val maleGood = BurmeseGrammarAuditor.auditDubbingPronouns("ကျွန်တော် ခင်ဗျားကို သတိပေးပြီးသားပဲ", "male")
-        assertTrue(maleGood.isEmpty())
+        val maleGood = BurmeseGrammarAuditor.auditDubbingPronouns("ကျွန်တော် ခင်ဗျားကို ရှင်းပြပါမယ်", "male")
+        assertTrue("Must NOT false-positive on ရှင်းပြ for male speaker: $maleGood", maleGood.isEmpty())
 
-        val femaleGood = BurmeseGrammarAuditor.auditDubbingPronouns("ကျွန်မ ရှင့်ကို မယုံတော့ဘူး", "female")
-        assertTrue(femaleGood.isEmpty())
+        val maleAlive = BurmeseGrammarAuditor.auditDubbingPronouns("သူ အသက်ရှင်နေသေးတယ်", "male")
+        assertTrue("Must NOT false-positive on အသက်ရှင် for male speaker: $maleAlive", maleAlive.isEmpty())
+
+        val femaleGood = BurmeseGrammarAuditor.auditDubbingPronouns("ကျွန်မ ရှင့်ကို မယုံတော့ဘူး ဗျူဟာပြောင်းမယ်", "female")
+        assertTrue("Must NOT false-positive on ဗျူဟာ for female speaker: $femaleGood", femaleGood.isEmpty())
     }
 
     @Test
-    fun dubbingVoiceCastingMapsMaleFemaleAndUnsureFallback() {
+    fun dubbingVoiceCastingMapsMaleFemaleUnsureAndHonorsSplitVoicesFalse() {
         val voices = listOf(
             VoiceProfileEntity("edge_f", TtsEngineType.EDGE_TTS.id, "Nilar", "female", "my-MM-NilarNeural"),
             VoiceProfileEntity("edge_m", TtsEngineType.EDGE_TTS.id, "Thiha", "male", "my-MM-ThihaNeural")
@@ -69,10 +84,21 @@ class DubbingAndGrammarTest {
             segments = segments,
             cast = cast,
             availableVoices = voices,
-            unsureFallbackVoiceId = "my-MM-ThihaNeural"
+            unsureFallbackVoiceId = "my-MM-ThihaNeural",
+            splitVoices = true
         )
         assertEquals("my-MM-ThihaNeural", mapped.updatedSegments[0].assignedVoiceId)
         assertEquals("my-MM-NilarNeural", mapped.updatedSegments[1].assignedVoiceId)
         assertEquals("my-MM-ThihaNeural", mapped.updatedSegments[2].assignedVoiceId)
+
+        val singleVoice = DubbingStudioEngine.assignCastVoices(
+            segments = segments,
+            cast = cast,
+            availableVoices = voices,
+            unsureFallbackVoiceId = "my-MM-NilarNeural",
+            splitVoices = false,
+            singleVoiceId = "my-MM-NilarNeural"
+        )
+        assertTrue(singleVoice.updatedSegments.all { it.assignedVoiceId == "my-MM-NilarNeural" })
     }
 }

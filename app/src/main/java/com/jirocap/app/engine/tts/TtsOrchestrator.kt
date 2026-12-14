@@ -7,26 +7,36 @@ import com.jirocap.app.data.local.SegmentStatus
 import com.jirocap.app.data.local.SynthesisFlowMode
 import com.jirocap.app.data.local.TtsEngineType
 import com.jirocap.app.data.local.VoiceProfileEntity
+import com.jirocap.app.data.local.WorkflowMode
 import com.jirocap.app.data.settings.AppSettings
 import com.jirocap.app.engine.audio.AudioExtractor
 import com.jirocap.app.engine.audio.AudioPcmDsp
 import com.jirocap.app.util.DiagnosticsLogger
 import com.jirocap.app.util.TaskPauseController
+import kotlinx.coroutines.CancellationException
 import java.io.File
 
 /**
  * Orchestrates JiroCap's 4 TTS engines (EdgeTTS, Nara Offline, Gemini TTS, VoxCPM2 — zero ElevenLabs).
- * Enforces Flow mode strictly on EdgeTTS (auto-Classic otherwise) and auto-falls back from EdgeTTS 403 -> Gemini TTS.
+ * Enforces Flow mode strictly on EdgeTTS (auto-Classic otherwise and on multi-voice Dubbing),
+ * uses parameter-keyed WAV cache filenames so engine/voice/rate/pitch changes never serve stale audio,
+ * and auto-falls back from EdgeTTS 403 -> gender-matched Gemini TTS.
  */
 object TtsOrchestrator {
 
     fun resolveEffectiveFlowMode(
         engine: TtsEngineType,
-        requested: SynthesisFlowMode
-    ): SynthesisFlowMode = if (engine == TtsEngineType.EDGE_TTS && requested == SynthesisFlowMode.FLOW) {
-        SynthesisFlowMode.FLOW
-    } else {
-        SynthesisFlowMode.CLASSIC
+        requested: SynthesisFlowMode,
+        workflowMode: WorkflowMode = WorkflowMode.RECAP_TRANSLATE,
+        hasMultipleVoices: Boolean = false
+    ): SynthesisFlowMode {
+        if (engine != TtsEngineType.EDGE_TTS || requested != SynthesisFlowMode.FLOW) {
+            return SynthesisFlowMode.CLASSIC
+        }
+        if (workflowMode == WorkflowMode.DUBBING && hasMultipleVoices) {
+            return SynthesisFlowMode.CLASSIC
+        }
+        return SynthesisFlowMode.FLOW
     }
 
     fun isEdgeBlocked403(error: Throwable): Boolean {
@@ -34,16 +44,53 @@ object TtsOrchestrator {
         return msg.contains("403") || msg.contains("Forbidden", ignoreCase = true)
     }
 
-    fun defaultVoiceCatalog(): List<VoiceProfileEntity> = listOf(
-        VoiceProfileEntity("edge_nilar", TtsEngineType.EDGE_TTS.id, "Nilar (Female MM)", "female", "my-MM-NilarNeural", isDownloaded = true),
-        VoiceProfileEntity("edge_thiha", TtsEngineType.EDGE_TTS.id, "Thiha (Male MM)", "male", "my-MM-ThihaNeural", isDownloaded = true),
-        VoiceProfileEntity("nara_default", TtsEngineType.NARA_OFFLINE.id, "Nara Offline (MM)", "female", "nara_mini", isDownloaded = false),
-        VoiceProfileEntity("gemini_kore", TtsEngineType.GEMINI_TTS.id, "Gemini Kore (Female)", "female", "Kore", isDownloaded = true),
-        VoiceProfileEntity("gemini_puck", TtsEngineType.GEMINI_TTS.id, "Gemini Puck (Male)", "male", "Puck", isDownloaded = true),
-        VoiceProfileEntity("gemini_charon", TtsEngineType.GEMINI_TTS.id, "Gemini Charon (Deep Male)", "male", "Charon", isDownloaded = true),
-        VoiceProfileEntity("gemini_aoede", TtsEngineType.GEMINI_TTS.id, "Gemini Aoede (Warm Female)", "female", "Aoede", isDownloaded = true),
-        VoiceProfileEntity("voxcpm_custom", TtsEngineType.VOXCPM2.id, "VoxCPM2 Custom Clone", "neutral", "voxcpm2_clone", isDownloaded = true)
-    )
+    fun fallbackGeminiVoiceFor(voiceId: String, genderHint: String = ""): String {
+        val lower = voiceId.lowercase()
+        val g = genderHint.lowercase()
+        val isMale = g == "male" ||
+            lower.contains("thiha") ||
+            lower.contains("banyar") ||
+            lower.contains("htet") ||
+            lower.contains("puck") ||
+            lower.contains("charon") ||
+            lower.contains("male")
+        return if (isMale) "Puck" else "Kore"
+    }
+
+    fun buildSegmentCacheKey(
+        engine: TtsEngineType,
+        voice: String,
+        ratePercent: Int,
+        pitchHz: Int,
+        flowMode: SynthesisFlowMode,
+        text: String
+    ): String {
+        val raw = "${engine.id}|$voice|$ratePercent|$pitchHz|${flowMode.id}|${text.trim()}"
+        return (raw.hashCode().toLong() and 0xFFFFFFFFL).toString(16)
+    }
+
+    fun defaultVoiceCatalog(): List<VoiceProfileEntity> {
+        val naraEntries = NaraTtsClient.VOICE_CATALOG.values.map { spec ->
+            VoiceProfileEntity(
+                id = spec.profileId,
+                engineId = TtsEngineType.NARA_OFFLINE.id,
+                displayName = spec.displayName,
+                gender = spec.gender,
+                voiceCode = spec.voiceKey,
+                isDownloaded = false
+            )
+        }
+        return buildList {
+            add(VoiceProfileEntity("edge_nilar", TtsEngineType.EDGE_TTS.id, "Nilar (Female MM)", "female", "my-MM-NilarNeural", isDownloaded = true))
+            add(VoiceProfileEntity("edge_thiha", TtsEngineType.EDGE_TTS.id, "Thiha (Male MM)", "male", "my-MM-ThihaNeural", isDownloaded = true))
+            addAll(naraEntries)
+            add(VoiceProfileEntity("gemini_kore", TtsEngineType.GEMINI_TTS.id, "Gemini Kore (Female)", "female", "Kore", isDownloaded = true))
+            add(VoiceProfileEntity("gemini_puck", TtsEngineType.GEMINI_TTS.id, "Gemini Puck (Male)", "male", "Puck", isDownloaded = true))
+            add(VoiceProfileEntity("gemini_charon", TtsEngineType.GEMINI_TTS.id, "Gemini Charon (Deep Male)", "male", "Charon", isDownloaded = true))
+            add(VoiceProfileEntity("gemini_aoede", TtsEngineType.GEMINI_TTS.id, "Gemini Aoede (Warm Female)", "female", "Aoede", isDownloaded = true))
+            add(VoiceProfileEntity("voxcpm_custom", TtsEngineType.VOXCPM2.id, "VoxCPM2 Custom Clone", "neutral", "voxcpm2_clone", isDownloaded = true))
+        }
+    }
 
     suspend fun synthesizeProjectSegments(
         context: Context,
@@ -52,22 +99,43 @@ object TtsOrchestrator {
         renderConfig: RenderConfigEntity,
         settings: AppSettings,
         voiceProfiles: List<VoiceProfileEntity>,
+        workflowMode: WorkflowMode = WorkflowMode.RECAP_TRANSLATE,
         onProgress: (String, Int) -> Unit
     ): List<SegmentEntity> {
         val ttsDir = File(projectDir, "tts").apply { mkdirs() }
         val engine = TtsEngineType.fromId(renderConfig.ttsEngineId)
-        val flowMode = resolveEffectiveFlowMode(engine, SynthesisFlowMode.fromId(renderConfig.synthesisFlowModeId))
         val activeSegments = segments.filter { !it.isSkipped && it.burmeseText.isNotBlank() }
         if (activeSegments.isEmpty()) return segments
 
+        val distinctVoices = activeSegments
+            .map { it.assignedVoiceId.ifBlank { renderConfig.ttsVoiceId } }
+            .distinct()
+        val hasMultipleVoices = distinctVoices.size > 1
+        val flowMode = resolveEffectiveFlowMode(
+            engine = engine,
+            requested = SynthesisFlowMode.fromId(renderConfig.synthesisFlowModeId),
+            workflowMode = workflowMode,
+            hasMultipleVoices = hasMultipleVoices
+        )
+
         // Flow Mode (EdgeTTS continuous group synthesis with WordBoundary slicing + silence trim)
         if (flowMode == SynthesisFlowMode.FLOW) {
-            return runCatching {
+            return try {
                 synthesizeEdgeFlowGroups(ttsDir, segments, activeSegments, renderConfig, onProgress)
-            }.getOrElse { err ->
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
                 if (isEdgeBlocked403(err) && settings.geminiKeyList().isNotEmpty()) {
                     DiagnosticsLogger.warn("TTS", "Edge TTS 403 in Flow mode -> falling back to Gemini TTS Classic")
-                    synthesizeClassic(context, ttsDir, segments, renderConfig.copy(ttsEngineId = TtsEngineType.GEMINI_TTS.id), settings, voiceProfiles, onProgress)
+                    synthesizeClassic(
+                        context = context,
+                        ttsDir = ttsDir,
+                        allSegments = segments,
+                        config = renderConfig.copy(ttsEngineId = TtsEngineType.GEMINI_TTS.id),
+                        settings = settings,
+                        voiceProfiles = voiceProfiles,
+                        onProgress = onProgress
+                    )
                 } else {
                     DiagnosticsLogger.warn("TTS", "Flow mode fallback to Classic: ${err.message}")
                     synthesizeClassic(context, ttsDir, segments, renderConfig, settings, voiceProfiles, onProgress)
@@ -90,16 +158,28 @@ object TtsOrchestrator {
         var done = 0
         for ((gIdx, group) in groups.withIndex()) {
             TaskPauseController.awaitIfPaused()
-            val allCached = group.all { seg ->
-                val f = seg.ttsAudioPath?.let(::File)
-                f != null && f.exists() && f.length() > 1000L && seg.ttsDurationMs > 0L
+            val voice = group.first().assignedVoiceId.ifBlank { config.ttsVoiceId.ifBlank { "my-MM-NilarNeural" } }
+            val expectedFiles = group.map { seg ->
+                val hash = buildSegmentCacheKey(
+                    engine = TtsEngineType.EDGE_TTS,
+                    voice = voice,
+                    ratePercent = config.ttsRatePercent,
+                    pitchHz = config.ttsPitchHz,
+                    flowMode = SynthesisFlowMode.FLOW,
+                    text = seg.burmeseText
+                )
+                File(ttsDir, "flow_${seg.orderIndex}_$hash.wav")
+            }
+            val allCached = group.indices.all { i ->
+                val seg = group[i]
+                val expected = expectedFiles[i]
+                seg.ttsAudioPath == expected.absolutePath && expected.exists() && expected.length() > 1000L && seg.ttsDurationMs > 0L
             }
             if (allCached) {
                 done += group.size
                 continue
             }
             onProgress("Flow TTS group ${gIdx + 1}/${groups.size}...", (done * 100) / activeSegments.size)
-            val voice = group.first().assignedVoiceId.ifBlank { config.ttsVoiceId.ifBlank { "my-MM-NilarNeural" } }
             val joinedText = group.joinToString(" ") { it.burmeseText.trim() }
             val groupMp3 = File(ttsDir, "flow_group_$gIdx.mp3")
             val groupWav = File(ttsDir, "flow_group_$gIdx.wav")
@@ -127,7 +207,7 @@ object TtsOrchestrator {
                 val eIdx = ((span.endMs * pcm.sampleRate) / 1000L).toInt().coerceIn(sIdx, pcm.samples.size)
                 val rawSlice = pcm.samples.copyOfRange(sIdx, eIdx)
                 val trimmed = AudioPcmDsp.trimLongSilences(rawSlice, pcm.sampleRate, minSilenceMs = 900, keepSilenceMs = 250)
-                val outWav = File(ttsDir, "flow_line_${seg.orderIndex}.wav")
+                val outWav = expectedFiles[idx]
                 AudioPcmDsp.writeWavMono(trimmed, pcm.sampleRate, outWav)
                 val durMs = (trimmed.size * 1000L) / pcm.sampleRate.coerceAtLeast(1)
                 updatedById[seg.id] = seg.copy(
@@ -159,18 +239,26 @@ object TtsOrchestrator {
         for ((step, idx) in activeIndices.withIndex()) {
             TaskPauseController.awaitIfPaused()
             val seg = updated[idx]
-            val existing = seg.ttsAudioPath?.let(::File)
-            if (existing != null && existing.exists() && existing.length() > 1000L && seg.ttsDurationMs > 0L) {
-                continue // Smart Cache: reuse existing TTS audio
-            }
-            onProgress("TTS ${step + 1}/${activeIndices.size} (${activeEngine.label})...", ((step + 1) * 100) / activeIndices.size.coerceAtLeast(1))
-            val wavFile = File(ttsDir, "seg_${seg.orderIndex}.wav")
             val voice = seg.assignedVoiceId.ifBlank { config.ttsVoiceId }
+            val cacheKey = buildSegmentCacheKey(
+                engine = activeEngine,
+                voice = voice,
+                ratePercent = config.ttsRatePercent,
+                pitchHz = config.ttsPitchHz,
+                flowMode = SynthesisFlowMode.CLASSIC,
+                text = seg.burmeseText
+            )
+            val wavFile = File(ttsDir, "seg_${seg.orderIndex}_$cacheKey.wav")
+            if (seg.ttsAudioPath == wavFile.absolutePath && wavFile.exists() && wavFile.length() > 1000L && seg.ttsDurationMs > 0L) {
+                continue // Smart Cache: exact parameter match
+            }
+
+            onProgress("TTS ${step + 1}/${activeIndices.size} (${activeEngine.label})...", ((step + 1) * 100) / activeIndices.size.coerceAtLeast(1))
 
             try {
                 when (activeEngine) {
                     TtsEngineType.EDGE_TTS -> {
-                        val mp3 = File(ttsDir, "seg_${seg.orderIndex}.mp3")
+                        val mp3 = File(ttsDir, "seg_${seg.orderIndex}_$cacheKey.mp3")
                         EdgeTtsClient.synthesizeToMp3(
                             text = seg.burmeseText,
                             voiceName = voice.ifBlank { "my-MM-NilarNeural" },
@@ -185,7 +273,11 @@ object TtsOrchestrator {
                         AudioPcmDsp.writeWavMono(trimmed, pcm.sampleRate, wavFile)
                     }
                     TtsEngineType.GEMINI_TTS -> {
-                        val geminiVoice = if (voice.startsWith("my-MM-")) "Kore" else voice.ifBlank { "Kore" }
+                        val geminiVoice = if (voice.startsWith("my-MM-") || voice.isBlank()) {
+                            fallbackGeminiVoiceFor(voice, seg.speakerGender)
+                        } else {
+                            voice
+                        }
                         GeminiTtsClient.synthesizeToWav(
                             text = seg.burmeseText,
                             voiceName = geminiVoice,
@@ -196,9 +288,14 @@ object TtsOrchestrator {
                     TtsEngineType.NARA_OFFLINE -> {
                         val client = naraClient ?: NaraTtsClient(context)
                         val speed = (1.0f + (config.ttsRatePercent / 100f)).coerceIn(0.75f, 1.35f)
+                        val resolvedKey = when {
+                            voice.isBlank() || voice == "nara_mini" -> "shoon"
+                            NaraTtsClient.VOICE_CATALOG.containsKey(voice) -> voice
+                            else -> voice
+                        }
                         client.synthesizeToWav(
                             text = seg.burmeseText,
-                            voiceKey = voice.ifBlank { "nara_mini" },
+                            voiceKey = resolvedKey,
                             speed = speed,
                             outWavFile = wavFile
                         )
@@ -223,13 +320,15 @@ object TtsOrchestrator {
                         )
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (err: Throwable) {
                 if (activeEngine == TtsEngineType.EDGE_TTS && isEdgeBlocked403(err) && settings.geminiKeyList().isNotEmpty()) {
                     DiagnosticsLogger.warn("TTS", "Edge TTS 403 blocked -> switching to Gemini TTS fallback")
                     activeEngine = TtsEngineType.GEMINI_TTS
                     GeminiTtsClient.synthesizeToWav(
                         text = seg.burmeseText,
-                        voiceName = "Kore",
+                        voiceName = fallbackGeminiVoiceFor(voice, seg.speakerGender),
                         settings = settings,
                         outputWav = wavFile
                     )

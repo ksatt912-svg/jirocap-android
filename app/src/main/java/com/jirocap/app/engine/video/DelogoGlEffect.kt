@@ -20,7 +20,8 @@ import com.jirocap.app.data.local.DelogoBox
  * - Mode 1 (GAUSSIAN_BLUR): Real multi-tap 2D GPU pixel blur
  * - Mode 2 (MOSAIC): Real GPU pixelation blocks
  * - Mode 3 (DARK_BAR): Opt-in clean dark cover bar
- * Supports up to 4 simultaneous regions in raw source coordinates.
+ * Supports up to 4 simultaneous regions in raw source coordinates using scalar vec4 uniforms
+ * (avoiding Media3 GlProgram GLSL uniform array name quirks).
  */
 @OptIn(UnstableApi::class)
 class DelogoGlEffect(
@@ -69,28 +70,22 @@ private class DelogoShaderProgram(
             glProgram.use()
             glProgram.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
             glProgram.setFloatsUniform("uResolution", floatArrayOf(frameW.toFloat(), frameH.toFloat()))
-            glProgram.setIntUniform("uBoxCount", boxes.size)
 
-            val rects = FloatArray(16)
-            val params = FloatArray(16)
-            boxes.forEachIndexed { i, b ->
-                // OpenGL texture v=0 is bottom, UI normalized y=0 is top -> flip Y cleanly
-                val x0 = b.x
-                val x1 = (b.x + b.w).coerceAtMost(1f)
-                val y0 = (1f - (b.y + b.h)).coerceAtLeast(0f)
-                val y1 = (1f - b.y).coerceAtMost(1f)
-                rects[i * 4 + 0] = x0
-                rects[i * 4 + 1] = y0
-                rects[i * 4 + 2] = x1
-                rects[i * 4 + 3] = y1
-
-                params[i * 4 + 0] = b.mode.shaderCode.toFloat()
-                params[i * 4 + 1] = b.strength
-                params[i * 4 + 2] = b.feather
-                params[i * 4 + 3] = 1f
+            for (i in 0 until 4) {
+                val b = boxes.getOrNull(i)
+                if (b != null) {
+                    // OpenGL texture v=0 is bottom, UI normalized y=0 is top -> flip Y cleanly
+                    val x0 = b.x
+                    val x1 = (b.x + b.w).coerceAtMost(1f)
+                    val y0 = (1f - (b.y + b.h)).coerceAtLeast(0f)
+                    val y1 = (1f - b.y).coerceAtMost(1f)
+                    glProgram.setFloatsUniform("uBox$i", floatArrayOf(x0, y0, x1, y1))
+                    glProgram.setFloatsUniform("uParam$i", floatArrayOf(b.mode.shaderCode.toFloat(), b.strength, b.feather, 1f))
+                } else {
+                    glProgram.setFloatsUniform("uBox$i", floatArrayOf(0f, 0f, 0f, 0f))
+                    glProgram.setFloatsUniform("uParam$i", floatArrayOf(0f, 0f, 0f, 0f))
+                }
             }
-            glProgram.setFloatsUniform("uBoxes", rects)
-            glProgram.setFloatsUniform("uParams", params)
             glProgram.bindAttributesAndUniforms()
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             GlUtil.checkGlError()
@@ -122,9 +117,14 @@ private class DelogoShaderProgram(
             precision highp float;
             uniform sampler2D uTexSampler;
             uniform vec2 uResolution;
-            uniform int uBoxCount;
-            uniform vec4 uBoxes[4];   // x0, y0, x1, y1 in GL UV
-            uniform vec4 uParams[4];  // mode, strength, feather, enabled
+            uniform vec4 uBox0;
+            uniform vec4 uBox1;
+            uniform vec4 uBox2;
+            uniform vec4 uBox3;
+            uniform vec4 uParam0;
+            uniform vec4 uParam1;
+            uniform vec4 uParam2;
+            uniform vec4 uParam3;
             varying vec2 vTexCoord;
 
             vec3 sampleEdgeAvgX(float xEdge, float yPos, float dy) {
@@ -191,37 +191,40 @@ private class DelogoShaderProgram(
                 return texture2D(uTexSampler, clamp(snapped, 0.001, 0.999)).rgb;
             }
 
+            vec3 applyBoxRegion(vec2 uv, vec3 color, vec4 box, vec4 p) {
+                if (p.w < 0.5) return color;
+                if (uv.x >= box.x && uv.x <= box.z && uv.y >= box.y && uv.y <= box.w) {
+                    float mode = p.x;
+                    float strength = p.y;
+                    float feather = max(p.z, 0.01);
+                    float bw = max(box.z - box.x, 0.001);
+                    float bh = max(box.w - box.y, 0.001);
+                    float fx = min((uv.x - box.x) / (bw * feather), (box.z - uv.x) / (bw * feather));
+                    float fy = min((uv.y - box.y) / (bh * feather), (box.w - uv.y) / (bh * feather));
+                    float alpha = clamp(min(fx, fy), 0.0, 1.0);
+
+                    vec3 effectColor;
+                    if (mode < 0.5) {
+                        effectColor = applyDelogo(uv, box, strength);
+                    } else if (mode < 1.5) {
+                        effectColor = applyGaussianBlur(uv, strength);
+                    } else if (mode < 2.5) {
+                        effectColor = applyMosaic(uv, strength);
+                    } else {
+                        effectColor = mix(color, vec3(0.04, 0.06, 0.11), mix(0.65, 0.95, strength));
+                    }
+                    return mix(color, effectColor, alpha);
+                }
+                return color;
+            }
+
             void main() {
                 vec4 base = texture2D(uTexSampler, vTexCoord);
                 vec3 color = base.rgb;
-                for (int i = 0; i < 4; i++) {
-                    if (i >= uBoxCount) break;
-                    vec4 box = uBoxes[i];
-                    vec4 p = uParams[i];
-                    if (vTexCoord.x >= box.x && vTexCoord.x <= box.z &&
-                        vTexCoord.y >= box.y && vTexCoord.y <= box.w) {
-                        float mode = p.x;
-                        float strength = p.y;
-                        float feather = max(p.z, 0.01);
-                        float bw = max(box.z - box.x, 0.001);
-                        float bh = max(box.w - box.y, 0.001);
-                        float fx = min((vTexCoord.x - box.x) / (bw * feather), (box.z - vTexCoord.x) / (bw * feather));
-                        float fy = min((vTexCoord.y - box.y) / (bh * feather), (box.w - vTexCoord.y) / (bh * feather));
-                        float alpha = clamp(min(fx, fy), 0.0, 1.0);
-
-                        vec3 effectColor;
-                        if (mode < 0.5) {
-                            effectColor = applyDelogo(vTexCoord, box, strength);
-                        } else if (mode < 1.5) {
-                            effectColor = applyGaussianBlur(vTexCoord, strength);
-                        } else if (mode < 2.5) {
-                            effectColor = applyMosaic(vTexCoord, strength);
-                        } else {
-                            effectColor = mix(color, vec3(0.04, 0.06, 0.11), mix(0.65, 0.95, strength));
-                        }
-                        color = mix(color, effectColor, alpha);
-                    }
-                }
+                color = applyBoxRegion(vTexCoord, color, uBox0, uParam0);
+                color = applyBoxRegion(vTexCoord, color, uBox1, uParam1);
+                color = applyBoxRegion(vTexCoord, color, uBox2, uParam2);
+                color = applyBoxRegion(vTexCoord, color, uBox3, uParam3);
                 gl_FragColor = vec4(color, base.a);
             }
         """

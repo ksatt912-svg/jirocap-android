@@ -18,7 +18,7 @@ object OwnVoiceSmartSplitter {
         silenceThreshold: Int = 320
     ): List<Pair<Long, Long>> {
         if (expectedCount <= 0 || samples.isEmpty() || sampleRate <= 0) return emptyList()
-        val totalMs = (samples.size * 1000L) / sampleRate
+        val totalMs = ((samples.size * 1000L) / sampleRate).coerceAtLeast(1L)
         if (expectedCount == 1) return listOf(0L to totalMs)
 
         val frameLen = (sampleRate / 50).coerceAtLeast(1) // 20ms
@@ -77,8 +77,13 @@ object OwnVoiceSmartSplitter {
 
         val spans = mutableListOf<Pair<Long, Long>>()
         var prev = 0L
-        for (cut in chosenCuts.take(cutsNeeded)) {
-            val c = cut.coerceIn(prev + 100L, totalMs - 100L)
+        val orderedCuts = chosenCuts.take(cutsNeeded)
+        for (i in orderedCuts.indices) {
+            val remainingCutsAfter = cutsNeeded - 1 - i
+            val minStep = min(100L, (totalMs / expectedCount.coerceAtLeast(1)).coerceAtLeast(1L))
+            val maxCut = (totalMs - (remainingCutsAfter + 1L) * minStep).coerceAtLeast(prev)
+            val minCut = (prev + minStep).coerceAtMost(maxCut)
+            val c = orderedCuts[i].coerceIn(minCut, maxCut)
             spans += prev to c
             prev = c
         }

@@ -36,6 +36,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,8 +66,8 @@ import kotlin.math.roundToInt
 
 /**
  * Interactive WYSIWYG Preview Stage:
- * - Plays source video inside target aspect ratio (Original, 16:9, 9:16, 1:1, 4:5)
- * - 1-finger pan + 2-finger pinch zoom on video canvas
+ * - Plays source video inside exact target aspect ratio (Original, 16:9, 9:16, 1:1, 4:5)
+ * - Stable-keyed 1-finger pan + 2-finger pinch zoom (never cancels mid-drag on Room updates)
  * - Up to 4 draggable + corner-resizable Delogo boxes
  * - Draggable Title + Episode banner and Subtitle Y bar
  * - Live Frame/Border indicator & Video-only Mirror preview
@@ -117,7 +118,7 @@ fun InteractivePreviewStage(
 
     val ratioMode = AspectRatioMode.fromId(renderConfig.aspectRatioId)
     val previewAspect = when (ratioMode) {
-        AspectRatioMode.ORIGINAL -> (srcWidth.coerceAtLeast(1).toFloat() / srcHeight.coerceAtLeast(1).toFloat()).coerceIn(0.56f, 2.0f)
+        AspectRatioMode.ORIGINAL -> (srcWidth.coerceAtLeast(1).toFloat() / srcHeight.coerceAtLeast(1).toFloat()).coerceAtLeast(0.1f)
         else -> ratioMode.ratioWidth.toFloat() / ratioMode.ratioHeight.toFloat()
     }
     val boxes = remember(renderConfig.delogoBoxesJson) { renderConfig.toDelogoBoxes() }
@@ -128,6 +129,16 @@ fun InteractivePreviewStage(
     } else {
         Color(frameStyle.accentHex.toInt())
     }
+
+    // Keep latest state & callbacks without restarting pointerInput mid-drag
+    val latestRenderConfig by rememberUpdatedState(renderConfig)
+    val latestBoxes by rememberUpdatedState(boxes)
+    val latestTitleCfg by rememberUpdatedState(titleCfg)
+    val latestOnSelectBox by rememberUpdatedState(onSelectBox)
+    val latestOnUpdateBoxes by rememberUpdatedState(onUpdateBoxes)
+    val latestOnUpdatePanZoom by rememberUpdatedState(onUpdatePanZoom)
+    val latestOnUpdateTitlePos by rememberUpdatedState(onUpdateTitlePos)
+    val latestOnUpdateSubtitleY by rememberUpdatedState(onUpdateSubtitleY)
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -152,17 +163,20 @@ fun InteractivePreviewStage(
         ) {
             val stageW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
             val stageH = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+            val latestStageW by rememberUpdatedState(stageW)
+            val latestStageH by rememberUpdatedState(stageH)
 
             // Video layer with 1-finger pan + 2-finger pinch zoom + video-only mirror
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .pointerInput(renderConfig.zoom, renderConfig.panX, renderConfig.panY) {
+                    .pointerInput(Unit) {
                         detectTransformGestures { _, pan, zoomChange, _ ->
-                            val newZoom = (renderConfig.zoom * zoomChange).coerceIn(0.6f, 3.5f)
-                            val newPanX = (renderConfig.panX + pan.x / stageW).coerceIn(-0.45f, 0.45f)
-                            val newPanY = (renderConfig.panY + pan.y / stageH).coerceIn(-0.45f, 0.45f)
-                            onUpdatePanZoom(newZoom, newPanX, newPanY)
+                            val cur = latestRenderConfig
+                            val newZoom = (cur.zoom * zoomChange).coerceIn(0.6f, 3.5f)
+                            val newPanX = (cur.panX + pan.x / latestStageW).coerceIn(-0.45f, 0.45f)
+                            val newPanY = (cur.panY + pan.y / latestStageH).coerceIn(-0.45f, 0.45f)
+                            latestOnUpdatePanZoom(newZoom, newPanX, newPanY)
                         }
                     }
                     .graphicsLayer {
@@ -215,20 +229,26 @@ fun InteractivePreviewStage(
                             color = if (isSelected) Color(0xFF38BDF8) else Color(0xCCF59E0B),
                             shape = RoundedCornerShape(6.dp)
                         )
-                        .pointerInput(box.id, boxes) {
+                        .pointerInput(box.id) {
+                            var curX = 0f
+                            var curY = 0f
                             detectDragGestures(
-                                onDragStart = { onSelectBox(box.id) }
+                                onDragStart = {
+                                    latestOnSelectBox(box.id)
+                                    val found = latestBoxes.firstOrNull { it.id == box.id }
+                                    curX = found?.x ?: box.x
+                                    curY = found?.y ?: box.y
+                                }
                             ) { change, drag ->
                                 change.consume()
-                                val updated = boxes.map { item ->
+                                curX += drag.x / latestStageW
+                                curY += drag.y / latestStageH
+                                val updated = latestBoxes.map { item ->
                                     if (item.id == box.id) {
-                                        item.copy(
-                                            x = item.x + drag.x / stageW,
-                                            y = item.y + drag.y / stageH
-                                        ).clamped()
+                                        item.copy(x = curX, y = curY).clamped()
                                     } else item
                                 }
-                                onUpdateBoxes(updated)
+                                latestOnUpdateBoxes(updated)
                             }
                         }
                 ) {
@@ -244,7 +264,7 @@ fun InteractivePreviewStage(
                     )
                     // Delete handle (top-right)
                     IconButton(
-                        onClick = { onUpdateBoxes(boxes.filterNot { it.id == box.id }) },
+                        onClick = { latestOnUpdateBoxes(latestBoxes.filterNot { it.id == box.id }) },
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .size(22.dp)
@@ -258,18 +278,26 @@ fun InteractivePreviewStage(
                             .align(Alignment.BottomEnd)
                             .size(22.dp)
                             .background(Color(0xEEF59E0B), CircleShape)
-                            .pointerInput(box.id, boxes) {
-                                detectDragGestures(onDragStart = { onSelectBox(box.id) }) { change, drag ->
+                            .pointerInput("resize_${box.id}") {
+                                var curW = 0f
+                                var curH = 0f
+                                detectDragGestures(
+                                    onDragStart = {
+                                        latestOnSelectBox(box.id)
+                                        val found = latestBoxes.firstOrNull { it.id == box.id }
+                                        curW = found?.w ?: box.w
+                                        curH = found?.h ?: box.h
+                                    }
+                                ) { change, drag ->
                                     change.consume()
-                                    val updated = boxes.map { item ->
+                                    curW += drag.x / latestStageW
+                                    curH += drag.y / latestStageH
+                                    val updated = latestBoxes.map { item ->
                                         if (item.id == box.id) {
-                                            item.copy(
-                                                w = item.w + drag.x / stageW,
-                                                h = item.h + drag.y / stageH
-                                            ).clamped()
+                                            item.copy(w = curW, h = curH).clamped()
                                         } else item
                                     }
-                                    onUpdateBoxes(updated)
+                                    latestOnUpdateBoxes(updated)
                                 }
                             },
                         contentAlignment = Alignment.Center
@@ -295,13 +323,19 @@ fun InteractivePreviewStage(
                         .align(Alignment.Center)
                         .offset { IntOffset(titleOffsetX, titleOffsetY) }
                         .border(1.dp, Color(0x9938BDF8), RoundedCornerShape(10.dp))
-                        .pointerInput(titleCfg) {
-                            detectDragGestures { change, drag ->
+                        .pointerInput("title_drag") {
+                            var tx = 0.5f
+                            var ty = 0.09f
+                            detectDragGestures(
+                                onDragStart = {
+                                    tx = latestTitleCfg.posX
+                                    ty = latestTitleCfg.posY
+                                }
+                            ) { change, drag ->
                                 change.consume()
-                                onUpdateTitlePos(
-                                    (titleCfg.posX + drag.x / stageW).coerceIn(0.10f, 0.90f),
-                                    (titleCfg.posY + drag.y / stageH).coerceIn(0.06f, 0.90f)
-                                )
+                                tx = (tx + drag.x / latestStageW).coerceIn(0.10f, 0.90f)
+                                ty = (ty + drag.y / latestStageH).coerceIn(0.06f, 0.90f)
+                                latestOnUpdateTitlePos(tx, ty)
                             }
                         }
                 ) {
@@ -327,10 +361,14 @@ fun InteractivePreviewStage(
                         .align(Alignment.Center)
                         .offset { IntOffset(0, subOffsetY) }
                         .padding(horizontal = 14.dp)
-                        .pointerInput(renderConfig.subtitlePosY) {
-                            detectDragGestures { change, drag ->
+                        .pointerInput("subtitle_drag") {
+                            var sy = 0.86f
+                            detectDragGestures(
+                                onDragStart = { sy = latestRenderConfig.subtitlePosY }
+                            ) { change, drag ->
                                 change.consume()
-                                onUpdateSubtitleY((renderConfig.subtitlePosY + drag.y / stageH).coerceIn(0.12f, 0.92f))
+                                sy = (sy + drag.y / latestStageH).coerceIn(0.12f, 0.92f)
+                                latestOnUpdateSubtitleY(sy)
                             }
                         }
                 ) {

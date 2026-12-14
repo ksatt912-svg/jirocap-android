@@ -2,6 +2,7 @@ package com.jirocap.app.engine.video
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Handler
@@ -21,10 +22,13 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
+import com.jirocap.app.data.local.DubAudioMixMode
 import com.jirocap.app.data.local.ProjectEntity
 import com.jirocap.app.data.local.RenderConfigEntity
 import com.jirocap.app.data.local.SegmentEntity
+import com.jirocap.app.data.local.WorkflowMode
 import com.jirocap.app.engine.audio.AudioExtractor
+import com.jirocap.app.engine.audio.AudioPcmDsp
 import com.jirocap.app.engine.audio.NarrationTrackBuilder
 import com.jirocap.app.util.DiagnosticsLogger
 import kotlinx.coroutines.CompletableDeferred
@@ -39,10 +43,13 @@ import java.io.FileOutputStream
 /**
  * Hardware-accelerated Media3 Transformer Render Engine for JiroCap.
  * Orchestrates Fair Use / Smart Sync / Dubbing timeline + GPU Delogo/Crop/Frame/Title/Subtitles +
- * master -18 LUFS audio track.
+ * master -18 LUFS audio track, with automatic lossless chunked export (Mp4LosslessMerger) for long movies.
  */
 @OptIn(UnstableApi::class)
 object RenderEngine {
+
+    private const val MAX_CLIPS_PER_CHUNK = 100
+    private const val MAX_CHUNK_DURATION_MS = 600_000L // 10 minutes per chunk
 
     suspend fun renderProject(
         context: Context,
@@ -72,14 +79,28 @@ object RenderEngine {
             sourceDurationMs = project.sourceDurationMs
         )
 
-        // Extract optional original & BGM wavs for master audio mix
-        val origWav = if (renderConfig.originalAudioVolume > 0.01f || project.mode().id == "dubbing") {
+        val isDubbing = project.mode() == WorkflowMode.DUBBING
+        val attenuateVocals = isDubbing && renderConfig.dubMixModeId == DubAudioMixMode.VOCAL_ATTENUATE_DUCK.id
+        val needsOrigAudio = (isDubbing && renderConfig.dubMixModeId != DubAudioMixMode.MUTE_ORIGINAL.id) ||
+            (!isDubbing && renderConfig.originalAudioVolume > 0.01f)
+
+        val origWav = if (needsOrigAudio) {
             val f = File(workDir, "orig_audio.wav")
-            runCatching { AudioExtractor.decodeAudioToMonoWav(File(project.sourceVideoPath), f, 24_000) }.getOrNull()
+            runCatching {
+                AudioExtractor.decodeAudioToMonoWav(
+                    inputFile = File(project.sourceVideoPath),
+                    outputWav = f,
+                    targetSampleRate = NarrationTrackBuilder.SAMPLE_RATE,
+                    attenuateVocals = attenuateVocals
+                )
+            }.getOrNull()
         } else null
+
         val bgmWav = project.bgmAudioPath?.let(::File)?.takeIf { it.exists() }?.let { src ->
             val f = File(workDir, "bgm_audio.wav")
-            runCatching { AudioExtractor.decodeAudioToMonoWav(src, f, 24_000) }.getOrNull()
+            runCatching {
+                AudioExtractor.decodeAudioToMonoWav(src, f, NarrationTrackBuilder.SAMPLE_RATE)
+            }.getOrNull()
         }
 
         onProgress("Mixing master audio (-18 LUFS)...", 20)
@@ -94,90 +115,187 @@ object RenderEngine {
         )
 
         onProgress("Building GPU video pipeline...", 28)
-        val videoItems = mutableListOf<EditedMediaItem>()
+        val chunks = partitionClipsIntoChunks(plan.clips)
         val freezeDir = File(workDir, "freeze_frames").apply { mkdirs() }
-        val retriever = if (plan.freezeCount > 0) MediaMetadataRetriever().apply { setDataSource(project.sourceVideoPath) } else null
+        val retriever = if (plan.freezeCount > 0) {
+            MediaMetadataRetriever().apply { setDataSource(project.sourceVideoPath) }
+        } else null
 
+        val chunkMp4s = mutableListOf<File>()
         try {
-            plan.clips.forEachIndexed { idx, clip ->
-                val clipDurUs = (clip.outEndMs - clip.outStartMs).coerceAtLeast(100L) * 1_000L
-                val relCues = plan.subtitleCues
-                    .filter { it.endUs >= clip.outStartMs * 1_000L && it.startUs <= clip.outEndMs * 1_000L }
-                    .map { cue ->
-                        TimedSubtitleCue(
-                            startUs = (cue.startUs - clip.outStartMs * 1_000L).coerceAtLeast(0L),
-                            endUs = (cue.endUs - clip.outStartMs * 1_000L).coerceAtLeast(10_000L),
-                            text = cue.text
-                        )
-                    }
-                val baseEffects = RenderEffectBuilder.buildClipVideoEffects(
+            if (chunks.size == 1) {
+                val composition = buildChunkComposition(
                     context = context,
+                    project = project,
                     renderConfig = renderConfig,
-                    srcW = project.sourceWidth,
-                    srcH = project.sourceHeight,
-                    subtitleCues = relCues,
-                    freezeZoomStart = clip.freezeZoomStart,
-                    freezeZoomEnd = clip.freezeZoomEnd,
-                    clipDurationUs = clipDurUs
-                ).toMutableList()
-
-                if (clip.kind == PlannedClipKind.FREEZE_ZOOM && retriever != null) {
-                    val bmp = retriever.getFrameAtTime(clip.srcStartMs * 1_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    val imgFile = File(freezeDir, "fz_$idx.jpg")
-                    if (bmp != null) {
-                        FileOutputStream(imgFile).use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
-                        bmp.recycle()
-                        val mediaItem = MediaItem.Builder()
-                            .setUri(Uri.fromFile(imgFile))
-                            .setImageDurationMs((clip.outEndMs - clip.outStartMs).coerceAtLeast(200L))
-                            .build()
-                        videoItems += EditedMediaItem.Builder(mediaItem)
-                            .setRemoveAudio(true)
-                            .setFrameRate(renderConfig.exportFps.coerceIn(24, 30))
-                            .setEffects(Effects(emptyList(), baseEffects))
-                            .build()
-                    }
-                } else {
-                    if (kotlin.math.abs(clip.videoSpeed - 1.0f) > 0.02f) {
-                        baseEffects.add(0, SpeedChangeEffect(constantSpeedProvider(clip.videoSpeed)))
-                    }
-                    val mediaItem = MediaItem.Builder()
-                        .setUri(Uri.fromFile(File(project.sourceVideoPath)))
-                        .setClippingConfiguration(
-                            MediaItem.ClippingConfiguration.Builder()
-                                .setStartPositionMs(clip.srcStartMs)
-                                .setEndPositionMs(clip.srcEndMs)
-                                .build()
-                        )
-                        .build()
-                    videoItems += EditedMediaItem.Builder(mediaItem)
-                        .setRemoveAudio(true)
-                        .setEffects(Effects(emptyList(), baseEffects))
-                        .build()
+                    clips = chunks[0],
+                    allSubtitleCues = plan.subtitleCues,
+                    audioWav = masterWav,
+                    freezeDir = freezeDir,
+                    retriever = retriever,
+                    chunkIndex = 0
+                )
+                runTransformerComposition(context, composition, outputMp4) { pct ->
+                    onProgress("Rendering GPU video ($pct%)...", 30 + (pct * 68) / 100)
                 }
+            } else {
+                DiagnosticsLogger.log("Render", "Chunked lossless export: ${chunks.size} chunks (${plan.clips.size} clips)")
+                for ((cIdx, chunkClips) in chunks.withIndex()) {
+                    val chunkStartMs = chunkClips.first().outStartMs
+                    val chunkEndMs = chunkClips.last().outEndMs
+                    val chunkWav = File(workDir, "chunk_${cIdx}_audio.wav")
+                    AudioPcmDsp.sliceWavFileMono(masterWav, chunkStartMs, chunkEndMs, chunkWav)
+
+                    val chunkMp4 = File(workDir, "chunk_${cIdx}.mp4")
+                    val composition = buildChunkComposition(
+                        context = context,
+                        project = project,
+                        renderConfig = renderConfig,
+                        clips = chunkClips,
+                        allSubtitleCues = plan.subtitleCues,
+                        audioWav = chunkWav,
+                        freezeDir = freezeDir,
+                        retriever = retriever,
+                        chunkIndex = cIdx
+                    )
+                    runTransformerComposition(context, composition, chunkMp4) { pct ->
+                        val overall = 30 + (((cIdx * 100 + pct) * 62) / (chunks.size * 100))
+                        onProgress("Rendering chunk ${cIdx + 1}/${chunks.size} ($pct%)...", overall)
+                    }
+                    chunkMp4s += chunkMp4
+                    runCatching { chunkWav.delete() }
+                }
+                onProgress("Merging MP4 chunks losslessly...", 94)
+                Mp4LosslessMerger.mergeChunks(chunkMp4s, outputMp4)
             }
         } finally {
             runCatching { retriever?.release() }
-        }
-
-        val audioItem = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(masterWav)))
-            .setRemoveVideo(true)
-            .build()
-
-        val composition = Composition.Builder(
-            listOf(
-                EditedMediaItemSequence(videoItems),
-                EditedMediaItemSequence(listOf(audioItem))
-            )
-        ).build()
-
-        runTransformerComposition(context, composition, outputMp4) { pct ->
-            onProgress("Rendering GPU video ($pct%)...", 30 + (pct * 68) / 100)
+            chunkMp4s.forEach { runCatching { it.delete() } }
         }
 
         DiagnosticsLogger.success("Render", "Exported ${outputMp4.name} (${outputMp4.length() / 1024} KB)")
         onProgress("Render Complete", 100)
         outputMp4
+    }
+
+    internal fun partitionClipsIntoChunks(clips: List<PlannedVideoClip>): List<List<PlannedVideoClip>> {
+        if (clips.isEmpty()) return emptyList()
+        val result = mutableListOf<List<PlannedVideoClip>>()
+        var current = mutableListOf<PlannedVideoClip>()
+        var chunkStartMs = clips.first().outStartMs
+
+        for (clip in clips) {
+            val wouldExceedDur = current.isNotEmpty() && (clip.outEndMs - chunkStartMs > MAX_CHUNK_DURATION_MS)
+            val wouldExceedCount = current.size >= MAX_CLIPS_PER_CHUNK
+            if (wouldExceedDur || wouldExceedCount) {
+                result += current
+                current = mutableListOf()
+                chunkStartMs = clip.outStartMs
+            }
+            current += clip
+        }
+        if (current.isNotEmpty()) result += current
+        return result
+    }
+
+    private fun buildChunkComposition(
+        context: Context,
+        project: ProjectEntity,
+        renderConfig: RenderConfigEntity,
+        clips: List<PlannedVideoClip>,
+        allSubtitleCues: List<TimedSubtitleCue>,
+        audioWav: File,
+        freezeDir: File,
+        retriever: MediaMetadataRetriever?,
+        chunkIndex: Int
+    ): Composition {
+        val chunkStartUs = clips.first().outStartMs * 1_000L
+        val chunkEndUs = clips.last().outEndMs * 1_000L
+        val videoItems = mutableListOf<EditedMediaItem>()
+
+        clips.forEachIndexed { idx, clip ->
+            val clipDurMs = (clip.outEndMs - clip.outStartMs).coerceAtLeast(100L)
+            val clipDurUs = clipDurMs * 1_000L
+            val baseEffects = RenderEffectBuilder.buildClipVideoEffects(
+                renderConfig = renderConfig,
+                srcW = project.sourceWidth,
+                srcH = project.sourceHeight,
+                freezeZoomStart = clip.freezeZoomStart,
+                freezeZoomEnd = clip.freezeZoomEnd,
+                clipDurationUs = clipDurUs
+            ).toMutableList()
+
+            if (clip.kind == PlannedClipKind.FREEZE_ZOOM) {
+                val imgFile = File(freezeDir, "fz_${chunkIndex}_$idx.jpg")
+                val extracted = retriever?.let { r ->
+                    r.getFrameAtTime(clip.srcStartMs * 1_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        ?: r.getFrameAtTime(clip.srcStartMs * 1_000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                }
+                val bmp = extracted ?: Bitmap.createBitmap(
+                    project.sourceWidth.coerceIn(128, 1920),
+                    project.sourceHeight.coerceIn(128, 1920),
+                    Bitmap.Config.ARGB_8888
+                ).also { Canvas(it).drawColor(renderConfig.canvasBgColorHex.toInt()) }
+
+                FileOutputStream(imgFile).use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+                bmp.recycle()
+                val mediaItem = MediaItem.Builder()
+                    .setUri(Uri.fromFile(imgFile))
+                    .setImageDurationMs(clipDurMs)
+                    .build()
+                videoItems += EditedMediaItem.Builder(mediaItem)
+                    .setRemoveAudio(true)
+                    .setFrameRate(renderConfig.exportFps.coerceIn(24, 30))
+                    .setEffects(Effects(emptyList(), baseEffects))
+                    .build()
+            } else {
+                if (kotlin.math.abs(clip.videoSpeed - 1.0f) > 0.005f) {
+                    baseEffects.add(0, SpeedChangeEffect(constantSpeedProvider(clip.videoSpeed)))
+                }
+                val mediaItem = MediaItem.Builder()
+                    .setUri(Uri.fromFile(File(project.sourceVideoPath)))
+                    .setClippingConfiguration(
+                        MediaItem.ClippingConfiguration.Builder()
+                            .setStartPositionMs(clip.srcStartMs)
+                            .setEndPositionMs(clip.srcEndMs)
+                            .build()
+                    )
+                    .build()
+                videoItems += EditedMediaItem.Builder(mediaItem)
+                    .setRemoveAudio(true)
+                    .setEffects(Effects(emptyList(), baseEffects))
+                    .build()
+            }
+        }
+
+        // Shift subtitle cues to chunk-local composition timeline (0..chunkDurUs) so global PTS matches across ALL clips
+        val compositionSubCues = allSubtitleCues
+            .filter { it.endUs >= chunkStartUs && it.startUs <= chunkEndUs }
+            .map { cue ->
+                TimedSubtitleCue(
+                    startUs = (cue.startUs - chunkStartUs).coerceAtLeast(0L),
+                    endUs = (cue.endUs - chunkStartUs).coerceAtLeast(10_000L),
+                    text = cue.text
+                )
+            }
+        val compositionOverlays = RenderEffectBuilder.buildCompositionOverlays(
+            context = context,
+            renderConfig = renderConfig,
+            compositionSubtitleCues = compositionSubCues
+        )
+
+        val audioItem = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(audioWav)))
+            .setRemoveVideo(true)
+            .build()
+
+        return Composition.Builder(
+            listOf(
+                EditedMediaItemSequence(videoItems),
+                EditedMediaItemSequence(listOf(audioItem))
+            )
+        )
+            .setEffects(Effects(emptyList(), compositionOverlays))
+            .build()
     }
 
     private suspend fun runTransformerComposition(
@@ -222,7 +340,9 @@ object RenderEngine {
             done.await()
         } finally {
             pollJob.cancel()
-            mainHandler.post { runCatching { transformerRef?.cancel() } }
+            if (!done.isCompleted) {
+                mainHandler.post { runCatching { transformerRef?.cancel() } }
+            }
         }
     }
 

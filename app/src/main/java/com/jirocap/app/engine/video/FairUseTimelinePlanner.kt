@@ -40,6 +40,10 @@ data class FairUsePlan(
  *   Auto Freeze OFF -> smooth slow-mo; Auto Freeze ON -> 1.35x slow cap + freeze-zoom on still spots).
  * - Fair Use ON: 1.5s source pieces (default 55% keep), skipping intermediate pieces, with
  *   exact slow-motion (0.5x = 3.0s) when Auto Freeze OFF or 1.35x slow + freezedetect zoom when ON.
+ *
+ * Sync Invariant: Every MOVE clip guarantees `srcEndMs <= segSrcEnd` and
+ * `round((srcEndMs - srcStartMs) / videoSpeed) == (outEndMs - outStartMs)`, and every segment's
+ * emitted video duration matches its target narration duration with zero dropped remainder.
  */
 object FairUseTimelinePlanner {
 
@@ -80,6 +84,55 @@ object FairUseTimelinePlanner {
         var keptSrcMs = 0L
         var freezeCount = 0
 
+        val maxSpeed = fairUse.localRecapMaxSpeed.coerceIn(1.0f, 1.5f)
+        val freezeMinSpeed = (1f / fairUse.freezeMaxSlowMo.coerceIn(1.05f, 2.0f))
+
+        fun emitSyncedMove(
+            srcStart: Long,
+            srcMaxEnd: Long,
+            desiredOutMs: Long,
+            minSpeed: Float
+        ): Long {
+            val availSrc = (srcMaxEnd - srcStart).coerceAtLeast(1L)
+            val maxPossibleOut = (availSrc.toDouble() / minSpeed.toDouble()).roundToLong().coerceAtLeast(1L)
+            val actualOut = min(desiredOutMs, maxPossibleOut).coerceAtLeast(1L)
+            val rawSpeed = availSrc.toFloat() / actualOut.toFloat()
+            val usedSrc = if (rawSpeed > maxSpeed) {
+                (actualOut.toDouble() * maxSpeed.toDouble()).roundToLong().coerceIn(1L, availSrc)
+            } else {
+                availSrc
+            }
+            val exactSpeed = (usedSrc.toFloat() / actualOut.toFloat()).coerceIn(minSpeed * 0.99f, maxSpeed * 1.01f)
+            clips += PlannedVideoClip(
+                kind = PlannedClipKind.MOVE,
+                srcStartMs = srcStart,
+                srcEndMs = srcStart + usedSrc,
+                outStartMs = outCursorMs,
+                outEndMs = outCursorMs + actualOut,
+                videoSpeed = exactSpeed
+            )
+            outCursorMs += actualOut
+            keptSrcMs += usedSrc
+            return actualOut
+        }
+
+        fun emitFreezeZoom(stillTimeMs: Long, durationMs: Long) {
+            if (durationMs <= 0L) return
+            val clampedStill = stillTimeMs.coerceIn(0L, (safeSrcTotal - 160L).coerceAtLeast(0L))
+            clips += PlannedVideoClip(
+                kind = PlannedClipKind.FREEZE_ZOOM,
+                srcStartMs = clampedStill,
+                srcEndMs = (clampedStill + 160L).coerceAtMost(safeSrcTotal),
+                outStartMs = outCursorMs,
+                outEndMs = outCursorMs + durationMs,
+                videoSpeed = 1.0f,
+                freezeZoomStart = 1.00f,
+                freezeZoomEnd = 1.06f
+            )
+            outCursorMs += durationMs
+            freezeCount++
+        }
+
         for (seg in activeSegs) {
             val segSrcStart = seg.startMs.coerceIn(0L, safeSrcTotal - 200L)
             val segSrcEnd = seg.endMs.coerceIn(segSrcStart + 200L, safeSrcTotal)
@@ -91,144 +144,84 @@ object FairUseTimelinePlanner {
                 val pieceMs = fairUse.pieceDurationMs.coerceIn(1_000L, 3_000L)
                 val keepFrac = (fairUse.keepPercent.coerceIn(25, 100) / 100f)
                 val strideMs = (pieceMs / keepFrac).roundToLong().coerceAtLeast(pieceMs)
+                val minSpeed = if (fairUse.autoFreezeEnabled) freezeMinSpeed else 0.50f
                 var srcPos = segSrcStart
                 var remOut = targetOutDur
 
-                while (remOut > 120L && srcPos < segSrcEnd) {
-                    val liveSrc = min(pieceMs, segSrcEnd - srcPos).coerceAtLeast(150L)
-                    if (fairUse.autoFreezeEnabled) {
-                        // Cap slow-mo at 1.35x -> output of live piece is up to liveSrc * 1.35, pad remainder with FREEZE_ZOOM
-                        val moveOut = min(remOut, (liveSrc * fairUse.freezeMaxSlowMo).roundToLong()).coerceAtLeast(150L)
-                        val speed = (liveSrc.toFloat() / moveOut.toFloat()).coerceIn(1f / fairUse.freezeMaxSlowMo, fairUse.localRecapMaxSpeed)
-                        clips += PlannedVideoClip(
-                            kind = PlannedClipKind.MOVE,
-                            srcStartMs = srcPos,
-                            srcEndMs = srcPos + liveSrc,
-                            outStartMs = outCursorMs,
-                            outEndMs = outCursorMs + moveOut,
-                            videoSpeed = speed
-                        )
-                        outCursorMs += moveOut
-                        keptSrcMs += liveSrc
-                        remOut -= moveOut
+                while (remOut > 0L && srcPos < segSrcEnd) {
+                    val availSrc = segSrcEnd - srcPos
+                    if (availSrc < 120L) break
+                    val liveSrc = min(pieceMs, availSrc)
+                    val moveOut = emitSyncedMove(
+                        srcStart = srcPos,
+                        srcMaxEnd = srcPos + liveSrc,
+                        desiredOutMs = remOut,
+                        minSpeed = minSpeed
+                    )
+                    remOut -= moveOut
 
-                        if (remOut > 250L) {
-                            val freezeOut = min(remOut, 1500L)
-                            val stillT = pickNearestStillSpot(freezeSpotsMs, srcPos, srcPos + liveSrc)
-                            clips += PlannedVideoClip(
-                                kind = PlannedClipKind.FREEZE_ZOOM,
-                                srcStartMs = stillT,
-                                srcEndMs = (stillT + 160L).coerceAtMost(safeSrcTotal),
-                                outStartMs = outCursorMs,
-                                outEndMs = outCursorMs + freezeOut,
-                                videoSpeed = 1.0f,
-                                freezeZoomStart = 1.00f,
-                                freezeZoomEnd = 1.06f
-                            )
-                            outCursorMs += freezeOut
-                            freezeCount++
-                            remOut -= freezeOut
-                        }
-                    } else {
-                        // Studio 99 default: 1.5s pieces played at ~0.5x (3.0s) skipping intermediate pieces
-                        val pieceOut = min(remOut, (liveSrc * 2L)).coerceAtLeast(150L)
-                        val speed = (liveSrc.toFloat() / pieceOut.toFloat()).coerceIn(0.45f, fairUse.localRecapMaxSpeed)
-                        clips += PlannedVideoClip(
-                            kind = PlannedClipKind.MOVE,
-                            srcStartMs = srcPos,
-                            srcEndMs = srcPos + liveSrc,
-                            outStartMs = outCursorMs,
-                            outEndMs = outCursorMs + pieceOut,
-                            videoSpeed = speed
-                        )
-                        outCursorMs += pieceOut
-                        keptSrcMs += liveSrc
-                        remOut -= pieceOut
+                    if (fairUse.autoFreezeEnabled && remOut > 250L) {
+                        val freezeOut = min(remOut, 1500L)
+                        val stillT = pickNearestStillSpot(freezeSpotsMs, srcPos, srcPos + liveSrc)
+                        emitFreezeZoom(stillT, freezeOut)
+                        remOut -= freezeOut
                     }
                     srcPos += strideMs
                 }
 
-                // If audio is still longer than available source pieces in segment, extend safely
-                if (remOut > 120L) {
+                // Cover any remaining narration duration with exact A/V sync (zero dropped remainder)
+                if (remOut > 0L) {
                     val tailT = pickNearestStillSpot(freezeSpotsMs, segSrcStart, segSrcEnd)
                     if (fairUse.autoFreezeEnabled) {
-                        clips += PlannedVideoClip(
-                            kind = PlannedClipKind.FREEZE_ZOOM,
-                            srcStartMs = tailT,
-                            srcEndMs = (tailT + 160L).coerceAtMost(safeSrcTotal),
-                            outStartMs = outCursorMs,
-                            outEndMs = outCursorMs + remOut,
-                            videoSpeed = 1.0f,
-                            freezeZoomStart = 1.00f,
-                            freezeZoomEnd = 1.06f
-                        )
-                        freezeCount++
+                        emitFreezeZoom(tailT, remOut)
                     } else {
-                        val safeTailEnd = (segSrcEnd).coerceAtLeast(segSrcStart + 200L)
-                        val safeTailStart = (safeTailEnd - min(pieceMs, segSrcDur)).coerceAtLeast(segSrcStart)
-                        val srcSpan = (safeTailEnd - safeTailStart).coerceAtLeast(150L)
-                        clips += PlannedVideoClip(
-                            kind = PlannedClipKind.MOVE,
-                            srcStartMs = safeTailStart,
-                            srcEndMs = safeTailEnd,
-                            outStartMs = outCursorMs,
-                            outEndMs = outCursorMs + remOut,
-                            videoSpeed = (srcSpan.toFloat() / remOut.toFloat()).coerceIn(0.45f, fairUse.localRecapMaxSpeed)
-                        )
-                        keptSrcMs += srcSpan
+                        val safeTailStart = (segSrcEnd - min(pieceMs, segSrcDur)).coerceAtLeast(segSrcStart)
+                        var guard = 0
+                        while (remOut > 0L && guard++ < 40) {
+                            val chunkOut = emitSyncedMove(
+                                srcStart = safeTailStart,
+                                srcMaxEnd = segSrcEnd,
+                                desiredOutMs = remOut,
+                                minSpeed = minSpeed
+                            )
+                            remOut -= chunkOut
+                        }
+                        if (remOut > 0L) {
+                            emitFreezeZoom(tailT, remOut)
+                        }
                     }
-                    outCursorMs += remOut
                 }
             } else {
                 // Fair Use OFF: Local RECAP Smart Sync (cap speed-up <= 1.25x)
-                val rawSpeed = segSrcDur.toFloat() / targetOutDur.toFloat()
-                if (fairUse.autoFreezeEnabled && rawSpeed < (1f / fairUse.freezeMaxSlowMo)) {
-                    val moveOut = (segSrcDur * fairUse.freezeMaxSlowMo).roundToLong().coerceAtMost(targetOutDur)
-                    val freezeOut = (targetOutDur - moveOut).coerceAtLeast(0L)
-                    clips += PlannedVideoClip(
-                        kind = PlannedClipKind.MOVE,
-                        srcStartMs = segSrcStart,
-                        srcEndMs = segSrcEnd,
-                        outStartMs = outCursorMs,
-                        outEndMs = outCursorMs + moveOut,
-                        videoSpeed = (segSrcDur.toFloat() / moveOut.coerceAtLeast(1L)).coerceIn(0.5f, fairUse.localRecapMaxSpeed)
-                    )
-                    outCursorMs += moveOut
-                    keptSrcMs += segSrcDur
-                    if (freezeOut > 120L) {
-                        val stillT = pickNearestStillSpot(freezeSpotsMs, segSrcStart, segSrcEnd)
-                        clips += PlannedVideoClip(
-                            kind = PlannedClipKind.FREEZE_ZOOM,
-                            srcStartMs = stillT,
-                            srcEndMs = (stillT + 160L).coerceAtMost(safeSrcTotal),
-                            outStartMs = outCursorMs,
-                            outEndMs = outCursorMs + freezeOut,
-                            videoSpeed = 1.0f,
-                            freezeZoomStart = 1.00f,
-                            freezeZoomEnd = 1.06f
-                        )
-                        outCursorMs += freezeOut
-                        freezeCount++
-                    }
-                } else {
-                    val clampedSpeed = rawSpeed.coerceIn(0.50f, fairUse.localRecapMaxSpeed)
-                    val actualOut = if (rawSpeed > fairUse.localRecapMaxSpeed) {
-                        // Trim excess source smoothly at <= 1.25x to keep frame-locked audio sync
-                        targetOutDur
+                val minSpeed = if (fairUse.autoFreezeEnabled) freezeMinSpeed else 0.50f
+                var remOut = targetOutDur
+                val firstOut = emitSyncedMove(
+                    srcStart = segSrcStart,
+                    srcMaxEnd = segSrcEnd,
+                    desiredOutMs = remOut,
+                    minSpeed = minSpeed
+                )
+                remOut -= firstOut
+
+                if (remOut > 0L) {
+                    val stillT = pickNearestStillSpot(freezeSpotsMs, segSrcStart, segSrcEnd)
+                    if (fairUse.autoFreezeEnabled) {
+                        emitFreezeZoom(stillT, remOut)
                     } else {
-                        targetOutDur
+                        var guard = 0
+                        while (remOut > 0L && guard++ < 40) {
+                            val chunkOut = emitSyncedMove(
+                                srcStart = segSrcStart,
+                                srcMaxEnd = segSrcEnd,
+                                desiredOutMs = remOut,
+                                minSpeed = minSpeed
+                            )
+                            remOut -= chunkOut
+                        }
+                        if (remOut > 0L) {
+                            emitFreezeZoom(stillT, remOut)
+                        }
                     }
-                    val usedSrc = min(segSrcDur, (actualOut * clampedSpeed).roundToLong()).coerceAtLeast(150L)
-                    clips += PlannedVideoClip(
-                        kind = PlannedClipKind.MOVE,
-                        srcStartMs = segSrcStart,
-                        srcEndMs = segSrcStart + usedSrc,
-                        outStartMs = outCursorMs,
-                        outEndMs = outCursorMs + actualOut,
-                        videoSpeed = clampedSpeed
-                    )
-                    outCursorMs += actualOut
-                    keptSrcMs += usedSrc
                 }
             }
 

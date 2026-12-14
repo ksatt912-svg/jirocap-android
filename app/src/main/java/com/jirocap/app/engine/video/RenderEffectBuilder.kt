@@ -12,20 +12,20 @@ import com.jirocap.app.data.local.RenderConfigEntity
 
 /**
  * Deterministic GPU effect stack builder:
- * 1. DelogoGlEffect (in raw source coordinates via inverse-affine mapping)
- * 2. CropAndTransformGlEffect (aspect ratio, Fit/Fill, zoom/pan, video-only mirror, optional Freeze-Zoom)
- * 3. FrameShaderGlEffect / StyledFrameOverlay
- * 4. TitleBannerOverlay & SubtitleBurnOverlay (crisp at final export resolution, never mirrored)
+ * Per-clip effects:
+ *   1. DelogoGlEffect (in raw source coordinates via inverse-affine mapping)
+ *   2. CropAndTransformGlEffect (aspect ratio, Fit/Fill, zoom/pan, video-only mirror, optional Freeze-Zoom)
+ *   3. GlassFrameGlEffect (if glass style chosen)
+ * Composition-level effects (global timeline PTS):
+ *   4. StyledFrameOverlay + TitleBannerOverlay + SubtitleBurnOverlay (crisp at final export resolution, never mirrored)
  */
 @OptIn(UnstableApi::class)
 object RenderEffectBuilder {
 
     fun buildClipVideoEffects(
-        context: Context,
         renderConfig: RenderConfigEntity,
         srcW: Int,
         srcH: Int,
-        subtitleCues: List<TimedSubtitleCue>,
         freezeZoomStart: Float = 1.0f,
         freezeZoomEnd: Float = 1.0f,
         clipDurationUs: Long = 1_500_000L
@@ -38,10 +38,12 @@ object RenderEffectBuilder {
         // 1. Delogo in raw source texture space (BEFORE Fit blurred backdrop, Mirror, or Freeze-Zoom)
         val previewBoxes = renderConfig.toDelogoBoxes()
         if (previewBoxes.isNotEmpty()) {
-            val sourceBoxes = previewBoxes.map { box ->
+            val sourceBoxes = previewBoxes.mapNotNull { box ->
                 DelogoCoordinateMath.previewToSource(box, crop, srcW, srcH, outW, outH)
             }
-            effects += DelogoGlEffect(sourceBoxes)
+            if (sourceBoxes.isNotEmpty()) {
+                effects += DelogoGlEffect(sourceBoxes)
+            }
         }
 
         // 2. Ratio Crop, Fit/Fill, Zoom/Pan, Video-only Mirror & Freeze-Zoom
@@ -59,8 +61,20 @@ object RenderEffectBuilder {
             effects += GlassFrameGlEffect(frameStyle)
         }
 
-        // 4. Crisp Overlays on top: Non-glass Border + Title Banner + Burned Subtitles
+        return effects
+    }
+
+    /**
+     * Composition-level crisp overlays that receive global composition `presentationTimeUs`
+     * so subtitles stay accurately synchronized across all clips (Clip 0..N) and never duplicate bitmaps.
+     */
+    fun buildCompositionOverlays(
+        context: Context,
+        renderConfig: RenderConfigEntity,
+        compositionSubtitleCues: List<TimedSubtitleCue>
+    ): List<Effect> {
         val overlays = mutableListOf<TextureOverlay>()
+        val frameStyle = FrameStyleMode.fromId(renderConfig.frameStyleId)
         if (frameStyle != FrameStyleMode.NONE && !frameStyle.isGlassShader) {
             overlays += StyledFrameOverlay(
                 style = frameStyle,
@@ -73,13 +87,9 @@ object RenderEffectBuilder {
         if (titleCfg.enabled && (titleCfg.text.isNotBlank() || titleCfg.showEpisodeTag)) {
             overlays += TitleBannerOverlay(context, titleCfg)
         }
-        if (renderConfig.subtitleEnabled && subtitleCues.isNotEmpty()) {
-            overlays += SubtitleBurnOverlay(context, subtitleCues, renderConfig)
+        if (renderConfig.subtitleEnabled && compositionSubtitleCues.isNotEmpty()) {
+            overlays += SubtitleBurnOverlay(context, compositionSubtitleCues, renderConfig)
         }
-        if (overlays.isNotEmpty()) {
-            effects += OverlayEffect(overlays)
-        }
-
-        return effects
+        return if (overlays.isNotEmpty()) listOf(OverlayEffect(overlays)) else emptyList()
     }
 }

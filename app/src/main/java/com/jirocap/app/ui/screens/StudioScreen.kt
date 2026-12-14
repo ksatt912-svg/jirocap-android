@@ -425,7 +425,41 @@ private fun Step3ScriptPanel(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            segments.take(40).forEach { seg ->
+            val pageSize = 30
+            val totalPages = ((segments.size + pageSize - 1) / pageSize).coerceAtLeast(1)
+            var currentPage by remember(project.id, totalPages) { mutableIntStateOf(0) }
+            val safePage = currentPage.coerceIn(0, totalPages - 1)
+            val pageStart = safePage * pageSize
+            val pageEnd = (pageStart + pageSize).coerceAtMost(segments.size)
+            val pageItems = if (segments.isEmpty()) emptyList() else segments.subList(pageStart, pageEnd)
+
+            if (totalPages > 1) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = { currentPage = (safePage - 1).coerceAtLeast(0) },
+                        enabled = safePage > 0
+                    ) {
+                        Text(JiroStrings.pick(lang, "ရှေ့စာမျက်နှာ", "Prev"))
+                    }
+                    Text(
+                        text = "${pageStart + 1}–$pageEnd / ${segments.size} (${safePage + 1}/$totalPages)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        onClick = { currentPage = (safePage + 1).coerceAtMost(totalPages - 1) },
+                        enabled = safePage < totalPages - 1
+                    ) {
+                        Text(JiroStrings.pick(lang, "နောက်စာမျက်နှာ", "Next"))
+                    }
+                }
+            }
+
+            pageItems.forEach { seg ->
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
                     modifier = Modifier
@@ -435,7 +469,8 @@ private fun Step3ScriptPanel(
                     Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
                             text = "#${seg.orderIndex + 1} · ${seg.startMs / 1000.0}s - ${seg.endMs / 1000.0}s" +
-                                if (seg.speakerId.isNotBlank()) " · ${seg.speakerId} (${seg.speakerGender})" else "",
+                                if (seg.speakerId.isNotBlank()) " · ${seg.speakerId} (${seg.speakerGender})" else "" +
+                                if (seg.isSkipped) " · [SKIPPED]" else "",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )

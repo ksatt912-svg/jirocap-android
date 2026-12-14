@@ -7,6 +7,7 @@ import com.google.gson.JsonParser
 import com.jirocap.app.data.local.LlmProviderType
 import com.jirocap.app.data.settings.AppSettings
 import com.jirocap.app.util.DiagnosticsLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -57,6 +58,10 @@ object LlmTranslationEngine {
         }
     }
 
+    /**
+     * Rotates through ALL configured Gemini keys (up to 20+) for the primary model,
+     * and falls back to `geminiFallbackModel` across available keys whenever the primary model fails.
+     */
     private suspend fun callGeminiWithRotation(
         prompt: String,
         settings: AppSettings,
@@ -68,26 +73,33 @@ object LlmTranslationEngine {
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .distinct()
+            .ifEmpty { listOf("gemini-2.5-flash") }
 
         var lastError: Throwable? = null
-        val maxAttempts = (keys.size * models.size).coerceAtMost(12)
-        repeat(maxAttempts) { attempt ->
-            val key = ApiKeyRotator.pickNextKey(keys) ?: keys[attempt % keys.size]
-            val model = models[(attempt / keys.size) % models.size]
-            try {
-                return callGeminiSingle(key, model, prompt, mediaParts)
-            } catch (t: Throwable) {
-                lastError = t
-                val msg = t.message.orEmpty()
-                if (msg.contains("429") || msg.contains("RESOURCE_EXHAUSTED")) {
-                    ApiKeyRotator.markRateLimited(key)
-                    DiagnosticsLogger.log("Gemini", "Key rate limited (429), rotating to next key")
-                    delay(400L)
-                } else if (msg.contains("401") || msg.contains("403") || msg.contains("API_KEY_INVALID")) {
-                    ApiKeyRotator.markInvalid(key)
-                    DiagnosticsLogger.log("Gemini", "Key rejected ($msg), skipping")
-                } else {
-                    delay(600L)
+        for (model in models) {
+            val attemptsForModel = keys.size.coerceAtLeast(1)
+            for (attempt in 0 until attemptsForModel) {
+                val key = ApiKeyRotator.pickNextKey(keys) ?: keys[attempt % keys.size]
+                try {
+                    return callGeminiSingle(key, model, prompt, mediaParts)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    lastError = t
+                    val msg = t.message.orEmpty()
+                    if (msg.contains("429") || msg.contains("RESOURCE_EXHAUSTED")) {
+                        ApiKeyRotator.markRateLimited(key)
+                        DiagnosticsLogger.log("Gemini", "[$model] Key rate limited (429), rotating to next key")
+                        delay(350L)
+                    } else if (msg.contains("401") || msg.contains("403") || msg.contains("API_KEY_INVALID")) {
+                        ApiKeyRotator.markInvalid(key)
+                        DiagnosticsLogger.log("Gemini", "[$model] Key rejected ($msg), skipping")
+                    } else if (msg.contains("404") || msg.contains("not found", ignoreCase = true)) {
+                        DiagnosticsLogger.warn("Gemini", "Model $model unavailable, trying fallback model")
+                        break
+                    } else {
+                        delay(500L)
+                    }
                 }
             }
         }
@@ -133,15 +145,19 @@ object LlmTranslationEngine {
             if (!resp.isSuccessful) {
                 throw IllegalStateException("HTTP ${resp.code}: ${body.take(260)}")
             }
-            val root = JsonParser.parseString(body).asJsonObject
-            val candidates = root.getAsJsonArray("candidates")
+            val root = JsonParser.parseString(body).takeIf { it.isJsonObject }?.asJsonObject
+                ?: throw IllegalStateException("Gemini returned non-object JSON")
+            val candidates = root.get("candidates")?.takeIf { it.isJsonArray }?.asJsonArray
                 ?: throw IllegalStateException("Gemini candidates empty")
-            val firstParts = candidates[0].asJsonObject
-                .getAsJsonObject("content")
-                .getAsJsonArray("parts")
+            val firstCand = candidates.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
+                ?: throw IllegalStateException("Gemini candidates empty")
+            val firstParts = firstCand.get("content")?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.get("parts")?.takeIf { it.isJsonArray }?.asJsonArray
+                ?: throw IllegalStateException("Gemini content parts missing")
             return buildString {
                 firstParts.forEach { el ->
-                    el.asJsonObject.get("text")?.asString?.let { append(it) }
+                    el.takeIf { it.isJsonObject }?.asJsonObject
+                        ?.get("text")?.takeIf { it.isJsonPrimitive }?.asString?.let { append(it) }
                 }
             }.trim()
         }
@@ -174,22 +190,27 @@ object LlmTranslationEngine {
             if (!resp.isSuccessful) {
                 throw IllegalStateException("HTTP ${resp.code}: ${body.take(260)}")
             }
-            val root = JsonParser.parseString(body).asJsonObject
-            return root.getAsJsonArray("choices")[0].asJsonObject
-                .getAsJsonObject("message")
-                .get("content").asString.trim()
+            val root = JsonParser.parseString(body).takeIf { it.isJsonObject }?.asJsonObject
+                ?: throw IllegalStateException("LLM returned non-object JSON")
+            val choices = root.get("choices")?.takeIf { it.isJsonArray }?.asJsonArray
+                ?: throw IllegalStateException("LLM choices missing")
+            val first = choices.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
+                ?: throw IllegalStateException("LLM choices empty")
+            return first.get("message")?.takeIf { it.isJsonObject }?.asJsonObject
+                ?.get("content")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
         }
     }
 
     fun parseIdTextItemsJson(rawJson: String): Map<Int, String> {
         val cleaned = extractJsonBlock(rawJson)
-        val root = JsonParser.parseString(cleaned).asJsonObject
-        val arr = root.getAsJsonArray("items") ?: return emptyMap()
+        val rootEl = runCatching { JsonParser.parseString(cleaned) }.getOrNull() ?: return emptyMap()
+        if (!rootEl.isJsonObject) return emptyMap()
+        val arr = rootEl.asJsonObject.get("items")?.takeIf { it.isJsonArray }?.asJsonArray ?: return emptyMap()
         val out = LinkedHashMap<Int, String>()
         for (el in arr) {
             if (!el.isJsonObject) continue
             val o = el.asJsonObject
-            val id = o.get("id")?.takeIf { it.isJsonPrimitive }?.asInt ?: continue
+            val id = o.get("id")?.takeIf { it.isJsonPrimitive }?.asString?.trim()?.toIntOrNull() ?: continue
             val text = o.get("text")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
             out[id] = text
         }

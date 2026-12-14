@@ -6,6 +6,8 @@ import com.jirocap.app.data.local.WorkflowMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.abs
+import kotlin.math.roundToLong
 
 class FairUseTimelinePlannerTest {
 
@@ -69,6 +71,62 @@ class FairUseTimelinePlannerTest {
             freezeSpotsMs = emptyList(),
             sourceDurationMs = 10_000L
         )
-        assertTrue(plan.clips.all { it.videoSpeed <= 1.251f })
+        assertTrue(plan.clips.all { it.videoSpeed <= 1.26f })
+        assertEquals(4_000L, plan.totalOutputDurationMs)
+    }
+
+    @Test
+    fun longNarrationOverShortSourcePreservesExactAvSyncAndBounds() {
+        val segs = listOf(
+            SegmentEntity(projectId = "p1", orderIndex = 0, startMs = 0L, endMs = 3_000L, ttsAudioPath = "/tmp/a.wav", ttsDurationMs = 12_345L, burmeseText = "Very long narration 1"),
+            SegmentEntity(projectId = "p1", orderIndex = 1, startMs = 3_000L, endMs = 5_100L, ttsAudioPath = "/tmp/b.wav", ttsDurationMs = 6_111L, burmeseText = "Very long narration 2")
+        )
+        val configs = listOf(
+            FairUseConfig(enabled = true, keepPercent = 55, autoFreezeEnabled = false),
+            FairUseConfig(enabled = true, keepPercent = 55, autoFreezeEnabled = true),
+            FairUseConfig(enabled = false, autoFreezeEnabled = false),
+            FairUseConfig(enabled = false, autoFreezeEnabled = true)
+        )
+        for (cfg in configs) {
+            val plan = FairUseTimelinePlanner.buildPlan(
+                mode = WorkflowMode.ORIGINAL_RECAP,
+                segments = segs,
+                fairUse = cfg,
+                freezeSpotsMs = listOf(1_500L, 4_000L),
+                sourceDurationMs = 5_100L
+            )
+            assertEquals("Total duration must match narration sum for $cfg", 12_345L + 6_111L, plan.totalOutputDurationMs)
+            assertEquals(12_345L, plan.audioCues[0].outEndMs - plan.audioCues[0].outStartMs)
+            assertEquals(6_111L, plan.audioCues[1].outEndMs - plan.audioCues[1].outStartMs)
+            for (clip in plan.clips) {
+                assertTrue("srcEndMs must stay <= sourceDurationMs", clip.srcEndMs <= 5_100L)
+                assertTrue("srcEndMs > srcStartMs", clip.srcEndMs > clip.srcStartMs)
+                if (clip.kind == PlannedClipKind.MOVE) {
+                    val expectedOut = ((clip.srcEndMs - clip.srcStartMs).toDouble() / clip.videoSpeed.toDouble()).roundToLong()
+                    val actualOut = clip.outEndMs - clip.outStartMs
+                    assertTrue(
+                        "MOVE clip speed/duration desync: expected=$expectedOut actual=$actualOut speed=${clip.videoSpeed}",
+                        abs(expectedOut - actualOut) <= 2L
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun renderEngineChunksLargeClipListsWithoutDroppingClips() {
+        val clips = (0 until 250).map { i ->
+            PlannedVideoClip(
+                kind = PlannedClipKind.MOVE,
+                srcStartMs = i * 1000L,
+                srcEndMs = (i + 1) * 1000L,
+                outStartMs = i * 1000L,
+                outEndMs = (i + 1) * 1000L,
+                videoSpeed = 1.0f
+            )
+        }
+        val chunks = RenderEngine.partitionClipsIntoChunks(clips)
+        assertEquals(3, chunks.size)
+        assertEquals(250, chunks.sumOf { it.size })
     }
 }

@@ -13,11 +13,13 @@ import com.jirocap.app.data.local.ScriptWritingConfig
 import com.jirocap.app.data.local.SegmentEntity
 import com.jirocap.app.data.local.SegmentStatus
 import com.jirocap.app.data.settings.AppSettings
+import com.jirocap.app.engine.audio.AudioExtractor
 import com.jirocap.app.util.DiagnosticsLogger
 import com.jirocap.app.util.TaskPauseController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.io.File
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -52,10 +54,10 @@ data class Stage4BatchResult(
 
 /**
  * Faithful Studio 99 4-Stage Original Recap Pipeline:
- * Stage 1: 55s clip multimodal analysis (dialogue | visual | mixed beats, actors/targets, CHAR_###).
- * Stage 2: Cross-clip Casting Editor unifying CHAR_### -> P001 with locked Burmese name_my.
- * Stage 3: Beat Importance Scoring (1..5 rubric) + budget filtering with after_skipped & introduce tags.
- * Stage 4: Final Burmese Storyteller Narrator with WRITTEN CONTINUITY LEDGER, TAIL, and targeted Self-Repair.
+ * Stage 1: 55s clip multimodal analysis (audio WAV + JPEG keyframes -> dialogue | visual | mixed beats, actors/targets, CHAR_###).
+ * Stage 2: Cross-clip Casting Editor unifying CHAR_### -> P001 with locked Burmese name_my and remapping all beats.
+ * Stage 3: Beat Importance Scoring (1..5 rubric) + non-destructive budget filtering (`isSkipped`) so Smart Cache never loses beats.
+ * Stage 4: Final Burmese Storyteller Narrator with WRITTEN CONTINUITY LEDGER, TAIL, and source-grounded Self-Repair.
  */
 object OriginalRecapEngine {
     const val CLIP_WINDOW_MS = 55_000L
@@ -119,15 +121,16 @@ object OriginalRecapEngine {
 
     fun parseStage1ClipJson(rawJson: String, clipStartMs: Long, projectId: String): Stage1ClipResult {
         val cleaned = LlmTranslationEngine.extractJsonBlock(rawJson)
-        val root = JsonParser.parseString(cleaned).asJsonObject
+        val rootEl = runCatching { JsonParser.parseString(cleaned) }.getOrNull()
+        val root = rootEl?.takeIf { it.isJsonObject }?.asJsonObject ?: return Stage1ClipResult(emptyList(), emptyList())
         val beats = mutableListOf<SegmentEntity>()
-        val beatsArr = root.getAsJsonArray("beats")
+        val beatsArr = root.get("beats")?.takeIf { it.isJsonArray }?.asJsonArray
         if (beatsArr != null) {
             for ((idx, el) in beatsArr.withIndex()) {
                 if (!el.isJsonObject) continue
                 val o = el.asJsonObject
-                val sSec = o.get("start_sec")?.takeIf { it.isJsonPrimitive }?.asDouble ?: 0.0
-                val eSec = o.get("end_sec")?.takeIf { it.isJsonPrimitive }?.asDouble ?: (sSec + 2.0)
+                val sSec = o.get("start_sec")?.takeIf { it.isJsonPrimitive }?.asString?.toDoubleOrNull() ?: 0.0
+                val eSec = o.get("end_sec")?.takeIf { it.isJsonPrimitive }?.asString?.toDoubleOrNull() ?: (sSec + 2.0)
                 val absStart = clipStartMs + (sSec * 1000.0).toLong().coerceAtLeast(0L)
                 val absEnd = (clipStartMs + (eSec * 1000.0).toLong()).coerceAtLeast(absStart + 500L)
                 val kind = o.get("kind")?.takeIf { it.isJsonPrimitive }?.asString?.lowercase() ?: "mixed"
@@ -155,7 +158,7 @@ object OriginalRecapEngine {
             }
         }
         val chars = mutableListOf<Stage1ClipCharacter>()
-        val charsArr = root.getAsJsonArray("characters")
+        val charsArr = root.get("characters")?.takeIf { it.isJsonArray }?.asJsonArray
         if (charsArr != null) {
             for (el in charsArr) {
                 if (!el.isJsonObject) continue
@@ -200,14 +203,15 @@ object OriginalRecapEngine {
 
     fun parseStage2CastingJson(rawJson: String): Stage2CastingResult {
         val cleaned = LlmTranslationEngine.extractJsonBlock(rawJson)
-        val root = JsonParser.parseString(cleaned).asJsonObject
+        val rootEl = runCatching { JsonParser.parseString(cleaned) }.getOrNull()
+        val root = rootEl?.takeIf { it.isJsonObject }?.asJsonObject ?: return Stage2CastingResult(emptyList(), emptyMap())
         val cast = mutableListOf<CastCharacter>()
-        root.getAsJsonArray("cast")?.forEach { el ->
+        root.get("cast")?.takeIf { it.isJsonArray }?.asJsonArray?.forEach { el ->
             if (!el.isJsonObject) return@forEach
             val o = el.asJsonObject
             val cid = o.get("cast_id")?.takeIf { it.isJsonPrimitive }?.asString ?: return@forEach
             val others = mutableListOf<String>()
-            o.getAsJsonArray("other_names")?.forEach { n ->
+            o.get("other_names")?.takeIf { it.isJsonArray }?.asJsonArray?.forEach { n ->
                 if (n.isJsonPrimitive) others += n.asString
             }
             cast += CastCharacter(
@@ -221,15 +225,56 @@ object OriginalRecapEngine {
             )
         }
         val mapping = LinkedHashMap<Pair<Int, String>, String>()
-        root.getAsJsonArray("mapping")?.forEach { el ->
+        root.get("mapping")?.takeIf { it.isJsonArray }?.asJsonArray?.forEach { el ->
             if (!el.isJsonObject) return@forEach
             val o = el.asJsonObject
-            val clip = o.get("clip")?.takeIf { it.isJsonPrimitive }?.asInt ?: return@forEach
+            val clip = o.get("clip")?.takeIf { it.isJsonPrimitive }?.asString?.toIntOrNull() ?: return@forEach
             val localId = o.get("id")?.takeIf { it.isJsonPrimitive }?.asString ?: return@forEach
             val castId = o.get("cast_id")?.takeIf { it.isJsonPrimitive }?.asString ?: return@forEach
             mapping[clip to localId] = castId
         }
         return Stage2CastingResult(cast, mapping)
+    }
+
+    /**
+     * Applies Stage 2's cross-clip `(clipIdx, CHAR_###) -> P###` mapping onto every Stage 1 beat's
+     * `speakerId`, `actorsJson`, `targetsJson`, and `speakerGender`.
+     */
+    fun applyStage2CastingToBeats(
+        beatsWithClipIdx: List<Pair<Int, SegmentEntity>>,
+        mapping: Map<Pair<Int, String>, String>,
+        cast: List<CastCharacter>
+    ): List<SegmentEntity> {
+        val castById = cast.associateBy { it.castId }
+
+        fun remapId(clipIdx: Int, localId: String): String {
+            if (localId.isBlank()) return ""
+            return mapping[clipIdx to localId] ?: localId
+        }
+
+        fun remapJsonArray(clipIdx: Int, jsonArrayStr: String): String {
+            val el = runCatching { JsonParser.parseString(jsonArrayStr) }.getOrNull() ?: return "[]"
+            if (!el.isJsonArray) return "[]"
+            val remapped = el.asJsonArray.mapNotNull { item ->
+                item.takeIf { it.isJsonPrimitive }?.asString?.let { remapId(clipIdx, it) }
+            }
+            return gson.toJson(remapped)
+        }
+
+        return beatsWithClipIdx
+            .sortedBy { it.second.startMs }
+            .mapIndexed { idx, (clipIdx, beat) ->
+                val newSpeaker = remapId(clipIdx, beat.speakerId)
+                val newGender = castById[newSpeaker]?.gender?.takeIf { it.isNotBlank() } ?: beat.speakerGender
+                beat.copy(
+                    orderIndex = idx,
+                    beatId = "B${idx + 1}",
+                    speakerId = newSpeaker,
+                    speakerGender = newGender,
+                    actorsJson = remapJsonArray(clipIdx, beat.actorsJson),
+                    targetsJson = remapJsonArray(clipIdx, beat.targetsJson)
+                )
+            }
     }
 
     fun buildStage3ScoringPrompt(
@@ -257,12 +302,14 @@ object OriginalRecapEngine {
 
     fun parseStage3ScoresJson(rawJson: String): Map<String, Int> {
         val cleaned = LlmTranslationEngine.extractJsonBlock(rawJson)
-        val root = JsonParser.parseString(cleaned).asJsonObject
-        val scoresObj = root.getAsJsonObject("scores") ?: return emptyMap()
+        val rootEl = runCatching { JsonParser.parseString(cleaned) }.getOrNull() ?: return emptyMap()
+        if (!rootEl.isJsonObject) return emptyMap()
+        val scoresObj = rootEl.asJsonObject.get("scores")?.takeIf { it.isJsonObject }?.asJsonObject ?: return emptyMap()
         val out = LinkedHashMap<String, Int>()
         for ((k, v) in scoresObj.entrySet()) {
-            if (v.isJsonPrimitive) {
-                out[k] = v.asInt.coerceIn(1, 5)
+            val score = v.takeIf { it.isJsonPrimitive }?.asString?.toIntOrNull()
+            if (score != null) {
+                out[k] = score.coerceIn(1, 5)
             }
         }
         return out
@@ -341,12 +388,27 @@ object OriginalRecapEngine {
 
     fun buildStage4RepairPrompt(
         rejectedReasons: Map<String, String>,
-        acceptedFragments: Map<String, String>
+        acceptedFragments: Map<String, String>,
+        rejectedBeats: List<SegmentEntity> = emptyList(),
+        cast: List<CastCharacter> = emptyList(),
+        config: ScriptWritingConfig = ScriptWritingConfig()
     ): String = buildString {
         appendLine("YOUR PREVIOUS ANSWER WAS REJECTED. FIX THESE BEATS:")
         rejectedReasons.forEach { (id, reason) -> appendLine("- $id: $reason") }
         appendLine("REPAIR ONLY THESE STILL-MISSING/INVALID BEATS. Return ONLY those beat IDs under units. Do not rewrite already accepted beats.")
-        appendLine("Any repair must keep natural Burmese storyteller style: no ခင်ဗျာ/ခင်ဗျ/ရှင်/နော် endings, no literary သည်/၏, and no monotonous ပါတယ် on consecutive sentences.")
+        appendLine("Any repair must keep natural Burmese storyteller style: no ခင်ဗျာ/ခင်ဗျ/ရှင်/နော် endings, no literary သည်/၏/ထို, and no monotonous ပါတယ် on consecutive sentences.")
+        if (cast.isNotEmpty()) {
+            appendLine("CAST:")
+            cast.forEach { appendLine("- ${it.castId}: name_my='${it.nameMy}' (${it.gender}) role='${it.role}'") }
+        }
+        if (rejectedBeats.isNotEmpty()) {
+            appendLine("SOURCE EVIDENCE & TIMING BUDGET FOR REJECTED BEATS (preserve exact facts):")
+            rejectedBeats.forEach { b ->
+                val durSec = ((b.endMs - b.startMs).coerceAtLeast(1000L)) / 1000f
+                val budget = computeBeatBudget(durSec, config.budgetMode)
+                appendLine("- ${b.beatId} (say_within_sec=${budget.sayWithinSec}, max_letters=${budget.maxLetters}) speaker=${b.speakerId} actors=${b.actorsJson} targets=${b.targetsJson}: ${b.dialogueMeaning} | ${b.visualAction}")
+            }
+        }
         if (acceptedFragments.isNotEmpty()) {
             appendLine("ALREADY ACCEPTED FRAGMENTS (keep them; the repaired beats must continue smoothly between them and never repeat them):")
             acceptedFragments.forEach { (id, text) -> appendLine("- $id: $text") }
@@ -356,23 +418,104 @@ object OriginalRecapEngine {
 
     fun parseStage4BatchJson(rawJson: String): Stage4BatchResult {
         val cleaned = LlmTranslationEngine.extractJsonBlock(rawJson)
-        val root = JsonParser.parseString(cleaned).asJsonObject
+        val rootEl = runCatching { JsonParser.parseString(cleaned) }.getOrNull()
+        val root = rootEl?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: return Stage4BatchResult(emptyMap(), ContinuityState())
         val units = LinkedHashMap<String, String>()
-        root.getAsJsonObject("units")?.entrySet()?.forEach { (k, v) ->
+        root.get("units")?.takeIf { it.isJsonObject }?.asJsonObject?.entrySet()?.forEach { (k, v) ->
             if (v.isJsonPrimitive) units[k] = v.asString.trim()
         }
-        val csObj = root.getAsJsonObject("continuity_state")
+        val csObj = root.get("continuity_state")?.takeIf { it.isJsonObject }?.asJsonObject
         val state = if (csObj != null) {
             ContinuityState(
                 recap = csObj.get("recap")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty(),
                 endState = csObj.get("end_state")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty(),
-                newFacts = csObj.getAsJsonArray("new_facts")?.mapNotNull { it.takeIf { p -> p.isJsonPrimitive }?.asString }.orEmpty().take(4),
-                openThreads = csObj.getAsJsonArray("open_threads")?.mapNotNull { it.takeIf { p -> p.isJsonPrimitive }?.asString }.orEmpty()
+                newFacts = csObj.get("new_facts")?.takeIf { it.isJsonArray }?.asJsonArray
+                    ?.mapNotNull { it.takeIf { p -> p.isJsonPrimitive }?.asString }.orEmpty().take(4),
+                openThreads = csObj.get("open_threads")?.takeIf { it.isJsonArray }?.asJsonArray
+                    ?.mapNotNull { it.takeIf { p -> p.isJsonPrimitive }?.asString }.orEmpty()
             )
         } else {
             ContinuityState()
         }
         return Stage4BatchResult(units, state)
+    }
+
+    /**
+     * Merges Stage 4 repair output strictly for `rejectedKeys` and only accepts repairs that
+     * reduce or clear BurmeseGrammarAuditor violations.
+     */
+    fun mergeRepairedUnits(
+        batch: List<SegmentEntity>,
+        initialUnits: Map<String, String>,
+        accepted: MutableMap<String, String>,
+        rejectedReasons: Map<String, String>,
+        repairedUnits: Map<String, String>,
+        initialPrevLine: String?
+    ) {
+        val orderedIds = batch.map { it.beatId }
+        for ((idx, id) in orderedIds.withIndex()) {
+            if (id !in rejectedReasons) continue
+            val candidate = repairedUnits[id]?.trim().orEmpty()
+            if (candidate.isBlank()) continue
+            val prevLine = if (idx == 0) initialPrevLine else accepted[orderedIds[idx - 1]] ?: initialUnits[orderedIds[idx - 1]]
+            val oldText = initialUnits[id].orEmpty()
+            val oldIssueCount = BurmeseGrammarAuditor.auditRecapLine(oldText, prevLine).size
+            val newIssueCount = BurmeseGrammarAuditor.auditRecapLine(candidate, prevLine).size
+            if (newIssueCount == 0 || newIssueCount < oldIssueCount) {
+                accepted[id] = candidate
+            }
+        }
+    }
+
+    /**
+     * Non-destructive Stage 3 budget filter: preserves EVERY Stage 1 beat (marking pruned beats
+     * `isSkipped = true`) so Smart Cache retains the full beat timeline when changing RecapBudgetMode.
+     */
+    fun applyStage3BudgetFilter(
+        allBeats: List<SegmentEntity>,
+        budgetMode: RecapBudgetMode
+    ): Pair<List<SegmentEntity>, List<SegmentEntity>> {
+        val minScore = budgetMode.minImportanceScore
+        val seenCast = HashSet<String>()
+        val skippedSummary = StringBuilder()
+        val keptBeats = mutableListOf<SegmentEntity>()
+        val taggedAll = mutableListOf<SegmentEntity>()
+
+        for (beat in allBeats) {
+            if (beat.importanceScore < minScore && budgetMode != RecapBudgetMode.FULL_SMART_SYNC) {
+                if (skippedSummary.length < 220) {
+                    if (skippedSummary.isNotEmpty()) skippedSummary.append("; ")
+                    skippedSummary.append(beat.dialogueMeaning.ifBlank { beat.visualAction })
+                }
+                taggedAll += beat.copy(
+                    isSkipped = true,
+                    burmeseText = "",
+                    afterSkippedEvidence = "",
+                    introduceCastIdsJson = "[]"
+                )
+                continue
+            }
+            val newIntro = mutableListOf<String>()
+            if (beat.speakerId.isNotBlank() && seenCast.add(beat.speakerId)) {
+                newIntro += beat.speakerId
+            }
+            val active = beat.copy(
+                isSkipped = false,
+                afterSkippedEvidence = skippedSummary.toString(),
+                introduceCastIdsJson = gson.toJson(newIntro)
+            )
+            keptBeats += active
+            taggedAll += active
+            skippedSummary.clear()
+        }
+
+        // Safety: if every beat was below threshold, keep all beats unskipped
+        if (keptBeats.isEmpty() && allBeats.isNotEmpty()) {
+            val fallback = allBeats.map { it.copy(isSkipped = false, afterSkippedEvidence = "", introduceCastIdsJson = "[]") }
+            return fallback to fallback
+        }
+        return taggedAll to keptBeats
     }
 
     /** Extracts downscaled JPEG keyframes (480p long edge) across a 55s clip window for Gemini Stage 1. */
@@ -407,6 +550,35 @@ object OriginalRecapEngine {
         frames
     }
 
+    /** Extracts a compact 16kHz mono WAV (<=2MB for 55s) so Gemini Stage 1 actually hears clip dialogue. */
+    private suspend fun extractClipAudioPart(
+        videoPath: String,
+        clipStartMs: Long,
+        clipEndMs: Long,
+        tempDir: File?,
+        clipIdx: Int
+    ): InlineMediaPart? = withContext(Dispatchers.IO) {
+        runCatching {
+            val baseDir = tempDir ?: File(videoPath).parentFile ?: return@runCatching null
+            baseDir.mkdirs()
+            val wav = File(baseDir, "stage1_clip_$clipIdx.wav")
+            try {
+                AudioExtractor.decodeAudioToMonoWav(
+                    inputFile = File(videoPath),
+                    outputWav = wav,
+                    targetSampleRate = 16_000,
+                    startMs = clipStartMs,
+                    endMs = clipEndMs
+                )
+                if (wav.exists() && wav.length() in 100L..4_500_000L) {
+                    InlineMediaPart("audio/wav", Base64.encodeToString(wav.readBytes(), Base64.NO_WRAP))
+                } else null
+            } finally {
+                runCatching { wav.delete() }
+            }
+        }.getOrNull()
+    }
+
     suspend fun runFull4StagePipeline(
         projectId: String,
         videoPath: String,
@@ -415,6 +587,7 @@ object OriginalRecapEngine {
         settings: AppSettings,
         cachedStage1Beats: List<SegmentEntity>,
         cachedCast: List<CastCharacter>,
+        workDir: File? = null,
         onProgress: (String, Int) -> Unit
     ): Triple<List<SegmentEntity>, List<CastCharacter>, List<ContinuityState>> {
         val allBeats: MutableList<SegmentEntity>
@@ -426,34 +599,55 @@ object OriginalRecapEngine {
             cast = cachedCast
         } else {
             val totalClips = ceil(durationMs.toDouble() / CLIP_WINDOW_MS.toDouble()).toInt().coerceAtLeast(1)
-            val rawBeats = mutableListOf<SegmentEntity>()
+            val rawBeatsWithClip = mutableListOf<Pair<Int, SegmentEntity>>()
             val clipChars = LinkedHashMap<Int, List<Stage1ClipCharacter>>()
+            val rollingMemory = StringBuilder()
 
             for (clipIdx in 0 until totalClips) {
                 TaskPauseController.awaitIfPaused()
                 val startMs = (clipIdx * CLIP_WINDOW_MS - if (clipIdx > 0) CLIP_OVERLAP_MS else 0L).coerceAtLeast(0L)
                 val endMs = ((clipIdx + 1) * CLIP_WINDOW_MS).coerceAtMost(durationMs)
-                onProgress("Stage 1: Analyzing clip ${clipIdx + 1}/$totalClips (55s)...", (clipIdx * 35) / totalClips)
-                val frames = extractClipKeyframes(videoPath, startMs, endMs, maxFrames = 10)
-                val prompt = buildStage1ClipPrompt(startMs, endMs - startMs, rawBeats.takeLast(5), "")
-                val raw = LlmTranslationEngine.generateText(prompt, settings, mediaParts = frames, requireGemini = true)
+                onProgress("Stage 1: Analyzing clip ${clipIdx + 1}/$totalClips (55s audio + frames)...", (clipIdx * 35) / totalClips)
+
+                val mediaParts = mutableListOf<InlineMediaPart>()
+                extractClipAudioPart(videoPath, startMs, endMs, workDir, clipIdx)?.let { mediaParts += it }
+                mediaParts += extractClipKeyframes(videoPath, startMs, endMs, maxFrames = 10)
+
+                val recent = rawBeatsWithClip.takeLast(5).map { it.second }
+                val prompt = buildStage1ClipPrompt(startMs, endMs - startMs, recent, rollingMemory.toString())
+                val raw = LlmTranslationEngine.generateText(prompt, settings, mediaParts = mediaParts, requireGemini = true)
                 val parsed = parseStage1ClipJson(raw, startMs, projectId)
                 clipChars[clipIdx] = parsed.characters
-                // De-duplicate overlapped beats by startMs proximity
+
+                // De-duplicate overlapped beats by startMs proximity while preserving clipIdx for Stage 2 remapping
                 parsed.beats.forEach { candidate ->
-                    val dup = rawBeats.any { kotlin.math.abs(it.startMs - candidate.startMs) < 1200L && it.beatKind == candidate.beatKind }
-                    if (!dup) rawBeats += candidate
+                    val dup = rawBeatsWithClip.any { (_, prev) ->
+                        kotlin.math.abs(prev.startMs - candidate.startMs) < 1200L && prev.beatKind == candidate.beatKind
+                    }
+                    if (!dup) rawBeatsWithClip += (clipIdx to candidate)
+                }
+
+                // Append concise rolling story memory for subsequent clips
+                val clipSummary = parsed.beats.take(3)
+                    .mapNotNull { it.dialogueMeaning.ifBlank { it.visualAction }.takeIf(String::isNotBlank) }
+                    .joinToString("; ")
+                if (clipSummary.isNotBlank()) {
+                    if (rollingMemory.length > 700) {
+                        rollingMemory.delete(0, rollingMemory.length - 450)
+                    }
+                    if (rollingMemory.isNotEmpty()) rollingMemory.append(" | ")
+                    rollingMemory.append("Clip ${clipIdx + 1}: ").append(clipSummary.take(180))
                 }
             }
-            allBeats = rawBeats.sortedBy { it.startMs }.mapIndexed { i, b ->
-                b.copy(orderIndex = i, beatId = "B${i + 1}")
-            }.toMutableList()
 
             onProgress("Stage 2: Cross-Clip Casting Editor...", 45)
             val castPrompt = buildStage2CastingPrompt(emptyList(), clipChars)
             val castRaw = LlmTranslationEngine.generateText(castPrompt, settings)
             val castRes = parseStage2CastingJson(castRaw)
             cast = castRes.cast
+
+            // Apply Stage 2 mapping (clipIdx, CHAR_###) -> P### to speakerId, actorsJson, targetsJson, speakerGender
+            allBeats = applyStage2CastingToBeats(rawBeatsWithClip, castRes.mapping, cast).toMutableList()
 
             onProgress("Stage 3: Beat Importance Scoring (1-5)...", 58)
             val scorePrompt = buildStage3ScoringPrompt(allBeats, cast)
@@ -462,34 +656,12 @@ object OriginalRecapEngine {
             allBeats.replaceAll { b -> b.copy(importanceScore = scores[b.beatId] ?: 3) }
         }
 
-        // Apply budget filter & tag after_skipped / introduce
-        val minScore = config.budgetMode.minImportanceScore
-        val seenCast = HashSet<String>()
-        val skippedSummary = StringBuilder()
-        val keptBeats = mutableListOf<SegmentEntity>()
-        for (beat in allBeats) {
-            if (beat.importanceScore < minScore && config.budgetMode != RecapBudgetMode.FULL_SMART_SYNC) {
-                if (skippedSummary.length < 220) {
-                    if (skippedSummary.isNotEmpty()) skippedSummary.append("; ")
-                    skippedSummary.append(beat.dialogueMeaning.ifBlank { beat.visualAction })
-                }
-                continue
-            }
-            val newIntro = mutableListOf<String>()
-            if (beat.speakerId.isNotBlank() && seenCast.add(beat.speakerId)) {
-                newIntro += beat.speakerId
-            }
-            keptBeats += beat.copy(
-                afterSkippedEvidence = skippedSummary.toString(),
-                introduceCastIdsJson = gson.toJson(newIntro)
-            )
-            skippedSummary.clear()
-        }
-        val activeBeats = if (keptBeats.isEmpty()) allBeats else keptBeats
+        // Apply non-destructive Stage 3 budget filter (keeps all Stage 1 beats, marking pruned ones isSkipped=true)
+        val (allTaggedBeats, activeBeats) = applyStage3BudgetFilter(allBeats, config.budgetMode)
 
-        // Stage 4: Batched Narration + WRITTEN CONTINUITY LEDGER + Targeted Self-Repair
+        // Stage 4: Batched Narration + WRITTEN CONTINUITY LEDGER + Source-Grounded Self-Repair
         val ledger = mutableListOf<ContinuityState>()
-        val finalBeats = mutableListOf<SegmentEntity>()
+        val writtenByBeatId = LinkedHashMap<String, Pair<String, String>>()
         var tailText = ""
         val batchSize = 14
         val chunks = activeBeats.chunked(batchSize)
@@ -502,7 +674,8 @@ object OriginalRecapEngine {
             val parsed = parseStage4BatchJson(raw)
             val accepted = LinkedHashMap<String, String>()
             val rejected = LinkedHashMap<String, String>()
-            var prevLine: String? = tailText.ifBlank { null }
+            val batchInitialPrev: String? = tailText.ifBlank { null }
+            var prevLine: String? = batchInitialPrev
             for (beat in batch) {
                 val text = parsed.units[beat.beatId].orEmpty()
                 val issues = BurmeseGrammarAuditor.auditRecapLine(text, prevLine)
@@ -515,28 +688,43 @@ object OriginalRecapEngine {
             }
             if (rejected.isNotEmpty()) {
                 runCatching {
-                    val repairPrompt = buildStage4RepairPrompt(rejected, accepted)
+                    val rejectedBeatObjs = batch.filter { it.beatId in rejected }
+                    val repairPrompt = buildStage4RepairPrompt(
+                        rejectedReasons = rejected,
+                        acceptedFragments = accepted,
+                        rejectedBeats = rejectedBeatObjs,
+                        cast = cast,
+                        config = config
+                    )
                     val repairRaw = LlmTranslationEngine.generateText(repairPrompt, settings)
                     val repaired = parseStage4BatchJson(repairRaw).units
-                    repaired.forEach { (id, txt) -> if (txt.isNotBlank()) accepted[id] = txt }
+                    mergeRepairedUnits(batch, parsed.units, accepted, rejected, repaired, batchInitialPrev)
                 }
             }
+            val batchFinalTexts = mutableListOf<String>()
             batch.forEach { beat ->
                 val text = accepted[beat.beatId].orEmpty().ifBlank { parsed.units[beat.beatId].orEmpty() }
-                finalBeats += beat.copy(
-                    orderIndex = finalBeats.size,
-                    burmeseText = text,
-                    status = if (text.isNotBlank()) SegmentStatus.TRANSLATED.name else SegmentStatus.ERROR.name
-                )
+                val status = if (text.isNotBlank()) SegmentStatus.TRANSLATED.name else SegmentStatus.ERROR.name
+                writtenByBeatId[beat.beatId] = text to status
+                if (text.isNotBlank()) batchFinalTexts += text
             }
             if (parsed.nextContinuityState.recap.isNotBlank()) {
                 ledger += parsed.nextContinuityState
             }
-            tailText = finalBeats.takeLast(2).joinToString(" ") { it.burmeseText }.trim()
+            tailText = batchFinalTexts.takeLast(2).joinToString(" ").trim()
+        }
+
+        val finalAllBeats = allTaggedBeats.mapIndexed { idx, beat ->
+            if (beat.isSkipped) {
+                beat.copy(orderIndex = idx, isSkipped = true, burmeseText = "")
+            } else {
+                val (txt, st) = writtenByBeatId[beat.beatId] ?: ("" to SegmentStatus.ERROR.name)
+                beat.copy(orderIndex = idx, isSkipped = false, burmeseText = txt, status = st)
+            }
         }
 
         onProgress("Original Recap Script Ready", 100)
-        return Triple(finalBeats, cast, ledger)
+        return Triple(finalAllBeats, cast, ledger)
     }
 
     private fun scaleLongEdge(src: Bitmap, maxEdge: Int): Bitmap {

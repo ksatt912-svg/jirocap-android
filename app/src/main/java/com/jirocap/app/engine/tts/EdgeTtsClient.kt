@@ -14,10 +14,6 @@ import okhttp3.WebSocketListener
 import okio.ByteString
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
-import java.util.TimeZone
 import java.util.UUID
 
 data class WordBoundaryMark(
@@ -41,9 +37,9 @@ data class EdgeSynthesisResult(
  * Microsoft Edge Neural TTS client supporting:
  * - Classic line-by-line synthesis
  * - Studio 99 v63-flow continuous group synthesis (`wordBoundaryEnabled=true`)
+ * - Sec-MS-GEC v2 DRM token + automatic server Date clock-skew retry on 403
  */
 object EdgeTtsClient {
-    private const val TRUSTED_CLIENT_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
 
     suspend fun synthesizeToMp3(
         text: String,
@@ -66,6 +62,23 @@ object EdgeTtsClient {
         pitchHz: Int,
         enableWordBoundary: Boolean
     ): EdgeSynthesisResult = withContext(Dispatchers.IO) {
+        try {
+            synthesizeBytesOnce(text, voiceName, ratePercent, pitchHz, enableWordBoundary)
+        } catch (err: ClockSkewRetryException) {
+            DiagnosticsLogger.log("EdgeTTS", "Adjusted clock skew from server Date header, retrying once")
+            synthesizeBytesOnce(text, voiceName, ratePercent, pitchHz, enableWordBoundary)
+        }
+    }
+
+    private class ClockSkewRetryException(msg: String) : RuntimeException(msg)
+
+    private suspend fun synthesizeBytesOnce(
+        text: String,
+        voiceName: String,
+        ratePercent: Int,
+        pitchHz: Int,
+        enableWordBoundary: Boolean
+    ): EdgeSynthesisResult {
         val secMsGec = EdgeTtsDrm.generateSecMsGecV2()
         val connId = EdgeTtsDrm.generateConnectionId()
         val url = "${EdgeTtsDrm.WSS_BASE_URL}" +
@@ -84,10 +97,12 @@ object EdgeTtsClient {
         val audioOut = ByteArrayOutputStream()
         val boundaries = mutableListOf<WordBoundaryMark>()
         val reqId = UUID.randomUUID().toString().replace("-", "")
+        val formattedVoice = EdgeTtsDrm.formatVoiceName(voiceName)
 
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                val ts = rfc1123Now()
+                EdgeTtsDrm.adjustClockSkewFromDateHeader(response.header("Date"))
+                val ts = EdgeTtsDrm.formatEdgeTimestamp()
                 val configMsg = "X-Timestamp:$ts\r\n" +
                     "Content-Type:application/json; charset=utf-8\r\n" +
                     "Path:speech.config\r\n\r\n" +
@@ -98,7 +113,7 @@ object EdgeTtsClient {
                 val pitchStr = "${if (pitchHz >= 0) "+" else ""}${pitchHz.coerceIn(-25, 25)}Hz"
                 val escaped = escapeXml(text)
                 val ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='my-MM'>" +
-                    "<voice name='$voiceName'><prosody pitch='$pitchStr' rate='$rateStr'>$escaped</prosody></voice></speak>"
+                    "<voice name='$formattedVoice'><prosody pitch='$pitchStr' rate='$rateStr'>$escaped</prosody></voice></speak>"
                 val ssmlMsg = "X-RequestId:$reqId\r\n" +
                     "Content-Type:application/ssml+xml\r\n" +
                     "X-Timestamp:$ts\r\n" +
@@ -114,10 +129,12 @@ object EdgeTtsClient {
                     }
                 } else if (text.contains("Path:turn.end")) {
                     val bytes = audioOut.toByteArray()
-                    if (bytes.isEmpty()) {
-                        deferred.completeExceptionally(IllegalStateException("EdgeTTS returned empty audio"))
-                    } else {
-                        deferred.complete(EdgeSynthesisResult(bytes, boundaries.toList()))
+                    if (!deferred.isCompleted) {
+                        if (bytes.isEmpty()) {
+                            deferred.completeExceptionally(IllegalStateException("EdgeTTS returned empty audio"))
+                        } else {
+                            deferred.complete(EdgeSynthesisResult(bytes, boundaries.toList()))
+                        }
                     }
                     webSocket.close(1000, "done")
                 }
@@ -133,8 +150,36 @@ object EdgeTtsClient {
                 }
             }
 
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (!deferred.isCompleted) {
+                    val bytes = audioOut.toByteArray()
+                    if (bytes.isNotEmpty()) {
+                        deferred.complete(EdgeSynthesisResult(bytes, boundaries.toList()))
+                    } else {
+                        deferred.completeExceptionally(IllegalStateException("EdgeTTS WebSocket closing ($code): $reason"))
+                    }
+                }
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (!deferred.isCompleted) {
+                    val bytes = audioOut.toByteArray()
+                    if (bytes.isNotEmpty()) {
+                        deferred.complete(EdgeSynthesisResult(bytes, boundaries.toList()))
+                    } else {
+                        deferred.completeExceptionally(IllegalStateException("EdgeTTS WebSocket closed ($code): $reason"))
+                    }
+                }
+            }
+
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 val code = response?.code
+                if (code == 403 && EdgeTtsDrm.adjustClockSkewFromDateHeader(response.header("Date"))) {
+                    if (!deferred.isCompleted) {
+                        deferred.completeExceptionally(ClockSkewRetryException("EdgeTTS HTTP 403 with Date header"))
+                    }
+                    return
+                }
                 val msg = if (code != null) "EdgeTTS WebSocket HTTP $code: ${t.message}" else "EdgeTTS error: ${t.message}"
                 DiagnosticsLogger.warn("EdgeTTS", msg)
                 if (!deferred.isCompleted) {
@@ -144,7 +189,7 @@ object EdgeTtsClient {
         }
 
         val ws = HttpClientProvider.defaultClient.newWebSocket(request, listener)
-        try {
+        return try {
             withTimeout(45_000L) { deferred.await() }
         } finally {
             runCatching { ws.close(1000, "finished") }
@@ -154,17 +199,20 @@ object EdgeTtsClient {
     fun parseWordBoundaryJson(rawJson: String): List<WordBoundaryMark> {
         val out = mutableListOf<WordBoundaryMark>()
         runCatching {
-            val root = JsonParser.parseString(rawJson.trim()).asJsonObject
-            val arr = root.getAsJsonArray("Metadata") ?: return out
+            val rootEl = JsonParser.parseString(rawJson.trim())
+            if (!rootEl.isJsonObject) return out
+            val arr = rootEl.asJsonObject.get("Metadata")?.takeIf { it.isJsonArray }?.asJsonArray ?: return out
             for (el in arr) {
                 if (!el.isJsonObject) continue
                 val item = el.asJsonObject
-                if (item.get("Type")?.asString != "WordBoundary") continue
-                val data = item.getAsJsonObject("Data") ?: continue
+                val type = item.get("Type")?.takeIf { it.isJsonPrimitive }?.asString
+                if (type != "WordBoundary") continue
+                val data = item.get("Data")?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
                 // EdgeTTS returns ticks (100ns units) -> divide by 10_000 for milliseconds
-                val offsetMs = (data.get("Offset")?.asLong ?: 0L) / 10_000L
-                val durMs = (data.get("Duration")?.asLong ?: 0L) / 10_000L
-                val txt = data.getAsJsonObject("text")?.get("Text")?.asString.orEmpty()
+                val offsetMs = (data.get("Offset")?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L) / 10_000L
+                val durMs = (data.get("Duration")?.takeIf { it.isJsonPrimitive }?.asLong ?: 0L) / 10_000L
+                val txt = data.get("text")?.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("Text")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()
                 out += WordBoundaryMark(offsetMs, durMs, txt)
             }
         }
@@ -174,6 +222,7 @@ object EdgeTtsClient {
     /**
      * Maps a Flow group's consecutive script lines to exact [startMs, endMs] spans
      * using EdgeTTS WordBoundary timings (falling back gracefully to character proportion).
+     * Bounds are strictly monotonic and never throw IllegalArgumentException regardless of boundary jitter.
      */
     fun computeFlowLineTimeSpans(
         lines: List<String>,
@@ -182,6 +231,8 @@ object EdgeTtsClient {
     ): List<FlowLineSpan> {
         if (lines.isEmpty()) return emptyList()
         val safeTotal = totalDurationMs.coerceAtLeast(lines.size * 200L)
+        if (lines.size == 1) return listOf(FlowLineSpan(0, 0L, safeTotal))
+
         if (boundaries.size >= lines.size) {
             val spans = mutableListOf<FlowLineSpan>()
             var bCursor = 0
@@ -191,6 +242,7 @@ object EdgeTtsClient {
             for ((idx, line) in lines.withIndex()) {
                 val startMs = if (idx == 0) 0L else prevEnd
                 consumedChars += line.length.coerceAtLeast(1)
+                val remainingLines = lines.lastIndex - idx
                 val targetBoundaryIdx = if (idx == lines.lastIndex) {
                     boundaries.lastIndex
                 } else {
@@ -202,14 +254,17 @@ object EdgeTtsClient {
                     safeTotal
                 } else {
                     val mark = boundaries[targetBoundaryIdx]
-                    (mark.offsetMs + mark.durationMs).coerceIn(startMs + 150L, safeTotal - 100L)
+                    val maxAllowed = (safeTotal - remainingLines * 50L).coerceAtLeast(startMs + 1L)
+                    val minAllowed = (startMs + 150L).coerceAtMost(maxAllowed)
+                    (mark.offsetMs + mark.durationMs).coerceIn(minAllowed, maxAllowed)
                 }
                 spans += FlowLineSpan(idx, startMs, rawEnd)
                 prevEnd = rawEnd
             }
             return spans
         }
-        // Fallback: proportional char split
+
+        // Fallback: proportional char split with strictly valid bounds
         val totalChars = lines.sumOf { it.length.coerceAtLeast(1) }.coerceAtLeast(1)
         var cursorMs = 0L
         return lines.mapIndexed { idx, line ->
@@ -217,8 +272,11 @@ object EdgeTtsClient {
             val end = if (idx == lines.lastIndex) {
                 safeTotal
             } else {
-                val slice = (safeTotal * (line.length.coerceAtLeast(1).toDouble() / totalChars)).toLong().coerceAtLeast(200L)
-                (start + slice).coerceAtMost(safeTotal - (lines.lastIndex - idx) * 100L)
+                val remainingLines = lines.lastIndex - idx
+                val maxAllowed = (safeTotal - remainingLines * 50L).coerceAtLeast(start + 1L)
+                val minAllowed = (start + 150L).coerceAtMost(maxAllowed)
+                val slice = (safeTotal * (line.length.coerceAtLeast(1).toDouble() / totalChars)).toLong().coerceAtLeast(150L)
+                (start + slice).coerceIn(minAllowed, maxAllowed)
             }
             cursorMs = end
             FlowLineSpan(idx, start, end)
@@ -231,10 +289,4 @@ object EdgeTtsClient {
         .replace(">", "&gt;")
         .replace("\"", "&quot;")
         .replace("'", "&apos;")
-
-    private fun rfc1123Now(): String {
-        val sdf = SimpleDateFormat("EEE MMM dd yyyy HH:mm:ss 'GMT'Z", Locale.US)
-        sdf.timeZone = TimeZone.getTimeZone("UTC")
-        return sdf.format(Date())
-    }
 }

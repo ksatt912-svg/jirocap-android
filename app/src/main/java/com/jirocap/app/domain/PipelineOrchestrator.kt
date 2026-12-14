@@ -7,7 +7,6 @@ import com.jirocap.app.data.local.CastCharacter
 import com.jirocap.app.data.local.JiroCapDatabase
 import com.jirocap.app.data.local.ProjectEntity
 import com.jirocap.app.data.local.RenderConfigEntity
-import com.jirocap.app.data.local.SegmentEntity
 import com.jirocap.app.data.local.SegmentStatus
 import com.jirocap.app.data.local.WorkflowMode
 import com.jirocap.app.data.settings.SettingsStore
@@ -70,6 +69,9 @@ class PipelineOrchestrator(
     private fun projectDir(projectId: String): File =
         File(context.filesDir, "projects/$projectId").apply { mkdirs() }
 
+    private fun computeStage1CacheHash(project: ProjectEntity): String =
+        "${project.sourceVideoPath}|${project.sourceDurationMs}|stage1_v2"
+
     suspend fun runExtractAudioOrOcr(
         projectId: String,
         useOcr: Boolean,
@@ -96,7 +98,13 @@ class PipelineOrchestrator(
             }
             db.segmentDao().deleteByProject(projectId)
             db.segmentDao().upsertAll(segments)
-            db.projectDao().update(project.copy(currentStep = 2, updatedAtMs = System.currentTimeMillis()))
+            db.projectDao().update(
+                project.copy(
+                    stage1CacheHash = "",
+                    currentStep = 2,
+                    updatedAtMs = System.currentTimeMillis()
+                )
+            )
             finish(2, "Extracted ${segments.size} lines")
         } catch (t: Throwable) {
             fail(1, t)
@@ -108,7 +116,13 @@ class PipelineOrchestrator(
         val parsed = TranscriptionEngine.parseSrt(srtText, projectId)
         db.segmentDao().deleteByProject(projectId)
         db.segmentDao().upsertAll(parsed)
-        db.projectDao().update(project.copy(currentStep = 2, updatedAtMs = System.currentTimeMillis()))
+        db.projectDao().update(
+            project.copy(
+                stage1CacheHash = "",
+                currentStep = 2,
+                updatedAtMs = System.currentTimeMillis()
+            )
+        )
         DiagnosticsLogger.success("SRT", "Imported ${parsed.size} subtitle lines")
     }
 
@@ -117,14 +131,21 @@ class PipelineOrchestrator(
             val project = db.projectDao().getById(projectId) ?: error("Project not found")
             val settings = settingsStore.getSnapshot()
             val existingSegments = db.segmentDao().getByProject(projectId)
+            val renderCfg = db.renderConfigDao().getByProject(projectId) ?: RenderConfigEntity(projectId)
             val config = project.toScriptWritingConfig()
 
             when (project.mode()) {
                 WorkflowMode.ORIGINAL_RECAP -> {
-                    val cachedBeats = if (forceReanalyzeVideo) emptyList() else existingSegments
-                    val cachedCast: List<CastCharacter> = runCatching {
-                        gson.fromJson<List<CastCharacter>>(project.castRegistryJson, castListType)
-                    }.getOrNull().orEmpty()
+                    val expectedHash = computeStage1CacheHash(project)
+                    val cacheValid = !forceReanalyzeVideo &&
+                        project.stage1CacheHash == expectedHash &&
+                        existingSegments.any { it.beatId.isNotBlank() }
+                    val cachedBeats = if (cacheValid) existingSegments else emptyList()
+                    val cachedCast: List<CastCharacter> = if (cacheValid) {
+                        runCatching {
+                            gson.fromJson<List<CastCharacter>>(project.castRegistryJson, castListType)
+                        }.getOrNull().orEmpty()
+                    } else emptyList()
 
                     val (finalBeats, cast, ledger) = OriginalRecapEngine.runFull4StagePipeline(
                         projectId = projectId,
@@ -133,7 +154,8 @@ class PipelineOrchestrator(
                         config = config,
                         settings = settings,
                         cachedStage1Beats = cachedBeats,
-                        cachedCast = cachedCast
+                        cachedCast = cachedCast,
+                        workDir = File(projectDir(projectId), "stage1_tmp")
                     ) { msg, pct -> report(2, msg, pct) }
 
                     db.segmentDao().deleteByProject(projectId)
@@ -142,11 +164,13 @@ class PipelineOrchestrator(
                         project.copy(
                             castRegistryJson = gson.toJson(cast),
                             continuityLedgerJson = gson.toJson(ledger),
+                            stage1CacheHash = expectedHash,
                             currentStep = 3,
                             updatedAtMs = System.currentTimeMillis()
                         )
                     )
-                    finish(3, "Original Recap ready (${finalBeats.size} beats)")
+                    val activeCount = finalBeats.count { !it.isSkipped }
+                    finish(3, "Original Recap ready ($activeCount/${finalBeats.size} active beats)")
                 }
 
                 WorkflowMode.DUBBING -> {
@@ -166,21 +190,60 @@ class PipelineOrchestrator(
                         val prompt = LlmPromptBuilder.buildDubbingTranslationPrompt(batch, cast, project.dubOutputLanguage)
                         val raw = LlmTranslationEngine.generateText(prompt, settings)
                         val map = LlmTranslationEngine.parseIdTextItemsJson(raw)
+                        val flaggedForRepair = mutableListOf<Pair<com.jirocap.app.data.local.SegmentEntity, List<String>>>()
+
                         batch.forEach { seg ->
                             val txt = map[seg.orderIndex].orEmpty()
                             val idx = translated.indexOfFirst { it.id == seg.id }
                             if (idx >= 0 && txt.isNotBlank()) {
+                                val updatedSeg = translated[idx].copy(burmeseText = txt, status = SegmentStatus.TRANSLATED.name)
+                                translated[idx] = updatedSeg
                                 val pronounWarnings = BurmeseGrammarAuditor.auditDubbingPronouns(txt, seg.speakerGender)
                                 if (pronounWarnings.isNotEmpty()) {
-                                    DiagnosticsLogger.warn("Dubbing", "Line ${seg.orderIndex}: ${pronounWarnings.joinToString()}")
+                                    flaggedForRepair += updatedSeg to pronounWarnings
                                 }
-                                translated[idx] = translated[idx].copy(burmeseText = txt, status = SegmentStatus.TRANSLATED.name)
+                            }
+                        }
+
+                        // Targeted pronoun repair pass if any gender/pronoun leak was detected
+                        if (flaggedForRepair.isNotEmpty()) {
+                            runCatching {
+                                val repairPrompt = DubbingStudioEngine.buildDubbingPronounRepairPrompt(
+                                    flaggedForRepair,
+                                    project.dubOutputLanguage
+                                )
+                                val repairedMap = LlmTranslationEngine.parseIdTextItemsJson(
+                                    LlmTranslationEngine.generateText(repairPrompt, settings)
+                                )
+                                flaggedForRepair.forEach { (seg, oldIssues) ->
+                                    val repaired = repairedMap[seg.orderIndex]?.trim().orEmpty()
+                                    if (repaired.isNotBlank()) {
+                                        val newIssues = BurmeseGrammarAuditor.auditDubbingPronouns(repaired, seg.speakerGender)
+                                        if (newIssues.size < oldIssues.size) {
+                                            val idx = translated.indexOfFirst { it.id == seg.id }
+                                            if (idx >= 0) translated[idx] = translated[idx].copy(burmeseText = repaired)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
 
-                    val voices = db.voiceProfileDao().getAll().ifEmpty { TtsOrchestrator.defaultVoiceCatalog() }
-                    val mapped = DubbingStudioEngine.assignCastVoices(translated, cast, voices, project.dubUnsureVoiceId)
+                    val allVoices = db.voiceProfileDao().getAll().ifEmpty { TtsOrchestrator.defaultVoiceCatalog() }
+                    val engineVoices = allVoices.filter { it.engineId == renderCfg.ttsEngineId }.ifEmpty { allVoices }
+                    val engineFallback = engineVoices.firstOrNull { it.voiceCode == project.dubUnsureVoiceId }?.voiceCode
+                        ?: engineVoices.firstOrNull { it.voiceCode == renderCfg.ttsVoiceId }?.voiceCode
+                        ?: engineVoices.firstOrNull()?.voiceCode
+                        ?: renderCfg.ttsVoiceId
+
+                    val mapped = DubbingStudioEngine.assignCastVoices(
+                        segments = translated,
+                        cast = cast,
+                        availableVoices = engineVoices,
+                        unsureFallbackVoiceId = engineFallback,
+                        splitVoices = project.dubSplitVoices,
+                        singleVoiceId = renderCfg.ttsVoiceId.ifBlank { engineFallback }
+                    )
                     db.segmentDao().upsertAll(mapped.updatedSegments)
                     db.projectDao().update(
                         project.copy(
@@ -196,20 +259,24 @@ class PipelineOrchestrator(
                     require(existingSegments.isNotEmpty()) { "Transcribe / OCR / SRT အရင်ထည့်ပါ။" }
                     var contextMemory = project.contextMemoryJson.ifBlank { "{}" }
                     if (config.runContextMemory) {
-                        report(2, "Building Story Context Memory (mm name lock)...", 15)
-                        val memPrompt = LlmPromptBuilder.buildContextMemoryPrompt(
-                            contextMemory,
-                            existingSegments.take(80).map { "[${it.orderIndex}] ${it.originalText}" }
-                        )
-                        runCatching {
-                            contextMemory = LlmTranslationEngine.extractJsonBlock(
-                                LlmTranslationEngine.generateText(memPrompt, settings)
+                        val memChunks = existingSegments.chunked(80)
+                        for ((mIdx, chunk) in memChunks.withIndex()) {
+                            report(2, "Building Story Context Memory ${mIdx + 1}/${memChunks.size}...", 10 + (mIdx * 12) / memChunks.size.coerceAtLeast(1))
+                            val memPrompt = LlmPromptBuilder.buildContextMemoryPrompt(
+                                contextMemory,
+                                chunk.map { "[${it.orderIndex}] ${it.originalText}" }
                             )
+                            runCatching {
+                                contextMemory = LlmTranslationEngine.extractJsonBlock(
+                                    LlmTranslationEngine.generateText(memPrompt, settings)
+                                )
+                            }
                         }
                     }
 
                     val updated = existingSegments.toMutableList()
                     val batches = existingSegments.chunked(20)
+                    var prevTranslatedLine: String? = null
                     for ((bIdx, batch) in batches.withIndex()) {
                         report(2, "Translating recap batch ${bIdx + 1}/${batches.size}...", 25 + (bIdx * 55) / batches.size)
                         val firstIdx = batch.first().orderIndex
@@ -219,19 +286,40 @@ class PipelineOrchestrator(
                         val raw = LlmTranslationEngine.generateText(prompt, settings)
                         var translatedMap = LlmTranslationEngine.parseIdTextItemsJson(raw)
 
-                        if (config.runTranslationAuditor && translatedMap.isNotEmpty()) {
+                        // Run local Burmese grammar auditor so banned endings / literary forms trigger repair
+                        val grammarFlagged = mutableListOf<String>()
+                        var auditPrev = prevTranslatedLine
+                        batch.forEach { seg ->
+                            val line = translatedMap[seg.orderIndex].orEmpty()
+                            val issues = BurmeseGrammarAuditor.auditRecapLine(line, auditPrev)
+                            if (issues.isNotEmpty()) {
+                                grammarFlagged += "[${seg.orderIndex}]: ${issues.joinToString()}"
+                            }
+                            if (line.isNotBlank()) auditPrev = line
+                        }
+
+                        if ((config.runTranslationAuditor || grammarFlagged.isNotEmpty()) && translatedMap.isNotEmpty()) {
                             runCatching {
-                                val auditPrompt = LlmPromptBuilder.buildTranslationAuditorPrompt(batch, translatedMap)
-                                val auditedRaw = LlmTranslationEngine.generateText(auditPrompt, settings)
+                                val baseAuditPrompt = LlmPromptBuilder.buildTranslationAuditorPrompt(batch, translatedMap)
+                                val fullAuditPrompt = if (grammarFlagged.isNotEmpty()) {
+                                    baseAuditPrompt + "\nGRAMMAR VIOLATIONS TO FIX:\n" + grammarFlagged.joinToString("\n")
+                                } else baseAuditPrompt
+                                val auditedRaw = LlmTranslationEngine.generateText(fullAuditPrompt, settings)
                                 val audited = LlmTranslationEngine.parseIdTextItemsJson(auditedRaw)
-                                if (audited.size == batch.size) translatedMap = audited
+                                if (audited.isNotEmpty()) {
+                                    val merged = translatedMap.toMutableMap()
+                                    audited.forEach { (k, v) -> if (v.isNotBlank()) merged[k] = v }
+                                    translatedMap = merged
+                                }
                             }
                         }
+
                         batch.forEach { seg ->
                             val txt = translatedMap[seg.orderIndex].orEmpty()
                             val idx = updated.indexOfFirst { it.id == seg.id }
                             if (idx >= 0 && txt.isNotBlank()) {
                                 updated[idx] = updated[idx].copy(burmeseText = txt, status = SegmentStatus.TRANSLATED.name)
+                                prevTranslatedLine = txt
                             }
                         }
                     }
@@ -266,7 +354,8 @@ class PipelineOrchestrator(
                 segments = segments,
                 renderConfig = renderCfg,
                 settings = settings,
-                voiceProfiles = profiles
+                voiceProfiles = profiles,
+                workflowMode = project.mode()
             ) { msg, pct -> report(3, msg, pct) }
 
             db.segmentDao().upsertAll(updated)
