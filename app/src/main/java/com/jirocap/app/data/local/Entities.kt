@@ -225,7 +225,7 @@ data class DelogoBox(
 ) {
     fun clamped(): DelogoBox {
         val cw = w.coerceIn(0.03f, 1.0f)
-        val ch = h.coerceIn(0.03f, 1.0f)
+        val ch = h.coerceIn(0.015f, 1.0f)
         val cx = x.coerceIn(0f, (1f - cw).coerceAtLeast(0f))
         val cy = y.coerceIn(0f, (1f - ch).coerceAtLeast(0f))
         return copy(

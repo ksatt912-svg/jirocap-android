@@ -1,7 +1,9 @@
 package com.jirocap.app.ui.components
 
 import android.net.Uri
+import android.view.TextureView
 import android.view.ViewGroup
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -17,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -35,6 +38,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -42,7 +46,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -54,25 +68,28 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.ui.AspectRatioFrameLayout
-import androidx.media3.ui.PlayerView
 import com.jirocap.app.data.local.AspectRatioMode
 import com.jirocap.app.data.local.DelogoBox
 import com.jirocap.app.data.local.FrameStyleMode
 import com.jirocap.app.data.local.RenderConfigEntity
 import com.jirocap.app.data.local.ScaleFitMode
+import com.jirocap.app.engine.video.GlassFrameSpec
 import kotlinx.coroutines.delay
 import java.io.File
 import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Interactive WYSIWYG Preview Stage (120fps local-draft gesture architecture):
- * - All drag/resize/pan/zoom gestures update local Compose state ONLY during active touch
- *   (zero per-frame Room SQLite writes or recomposition jitter) and commit cleanly on release.
- * - Parent verticalScroll is automatically paused while dragging any box, title, or subtitle.
- * - 44dp corner touch targets on Delogo box resize & delete handles for effortless thumb control.
+ * Interactive WYSIWYG Preview Stage (v1.0.3):
+ * - Uses TextureView (exoPlayer.setVideoTextureView) instead of SurfaceView so HyperOS / Android
+ *   honors Compose graphicsLayer Zoom, Pan, Mirror, Fit/Fill, and rounded clipping with zero black-box offset.
+ * - Draws a crisp Export Frame Guideline (border + corner brackets + ratio badge) for the exact output ratio.
+ * - Renders Delogo/Blur boxes at true percentage dimensions (down to 1.5% height) with floating outside handles.
+ * - Previews StudioMax 3-layer Living Glass / Frosted Glass / Obsidian Glass frames matching GPU export geometry.
  */
 @Composable
 fun InteractivePreviewStage(
@@ -95,6 +112,9 @@ fun InteractivePreviewStage(
     val context = LocalContext.current
     val density = LocalDensity.current
     var isPlaying by remember { mutableStateOf(false) }
+    var decodedVideoW by remember(videoPath, srcWidth) { mutableIntStateOf(srcWidth.coerceAtLeast(16)) }
+    var decodedVideoH by remember(videoPath, srcHeight) { mutableIntStateOf(srcHeight.coerceAtLeast(16)) }
+    var attachedTextureView by remember(videoPath) { mutableStateOf<TextureView?>(null) }
 
     val exoPlayer = remember(videoPath) {
         ExoPlayer.Builder(context).build().apply {
@@ -107,7 +127,24 @@ fun InteractivePreviewStage(
     }
 
     DisposableEffect(exoPlayer) {
-        onDispose { exoPlayer.release() }
+        val listener = object : Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    decodedVideoW = videoSize.width
+                    decodedVideoH = videoSize.height
+                }
+            }
+
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+            }
+        }
+        exoPlayer.addListener(listener)
+        onDispose {
+            exoPlayer.removeListener(listener)
+            attachedTextureView?.let { exoPlayer.clearVideoTextureView(it) }
+            exoPlayer.release()
+        }
     }
 
     LaunchedEffect(seekToMs) {
@@ -120,20 +157,29 @@ fun InteractivePreviewStage(
     }
 
     val ratioMode = AspectRatioMode.fromId(renderConfig.aspectRatioId)
+    val scaleMode = ScaleFitMode.fromId(renderConfig.scaleFitModeId)
+    val videoAspect = (decodedVideoW.toFloat() / decodedVideoH.coerceAtLeast(1).toFloat()).coerceIn(0.2f, 5.0f)
     val previewAspect = when (ratioMode) {
-        AspectRatioMode.ORIGINAL -> (srcWidth.coerceAtLeast(1).toFloat() / srcHeight.coerceAtLeast(1).toFloat()).coerceAtLeast(0.1f)
+        AspectRatioMode.ORIGINAL -> videoAspect
         else -> ratioMode.ratioWidth.toFloat() / ratioMode.ratioHeight.toFloat()
     }
+    val stageMaxHeight = when {
+        previewAspect >= 1.25f -> 232.dp
+        previewAspect >= 0.78f -> 296.dp
+        else -> 348.dp
+    }
+
     val persistedBoxes = remember(renderConfig.delogoBoxesJson) { renderConfig.toDelogoBoxes() }
     val persistedTitle = remember(renderConfig.titleConfigJson) { renderConfig.toTitleConfig() }
     val frameStyle = FrameStyleMode.fromId(renderConfig.frameStyleId)
+    val glassSpec = remember(frameStyle) { GlassFrameSpec.forStyle(frameStyle) }
     val frameColor = if (frameStyle == FrameStyleMode.SOLID_BORDER || frameStyle == FrameStyleMode.ROUNDED_BORDER) {
         Color(renderConfig.frameBorderColorHex.toInt())
     } else {
         Color(frameStyle.accentHex.toInt())
     }
 
-    // Local 120fps draft states — never fight Room emissions mid-drag!
+    // Local 120fps draft states — never fight Room emissions mid-drag
     var isBoxGestureActive by remember { mutableStateOf(false) }
     var draftBoxes by remember { mutableStateOf(persistedBoxes) }
     LaunchedEffect(persistedBoxes, isBoxGestureActive) {
@@ -151,7 +197,6 @@ fun InteractivePreviewStage(
             draftPanY = renderConfig.panY
         }
     }
-    // Debounced commit for pinch/pan transforms so Room is written once gesture pauses
     LaunchedEffect(draftZoom, draftPanX, draftPanY, isPanZoomDirty) {
         if (isPanZoomDirty) {
             delay(160L)
@@ -188,137 +233,251 @@ fun InteractivePreviewStage(
         modifier = modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        BoxWithConstraints(
+        // Dark matte stage surround so non-16:9 export frames stand out cleanly
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 360.dp)
-                .aspectRatio(previewAspect, matchHeightConstraintsFirst = previewAspect < 1f)
-                .clip(RoundedCornerShape(12.dp))
-                .background(Color(renderConfig.canvasBgColorHex.toInt()))
-                .let { mod ->
-                    if (frameStyle != FrameStyleMode.NONE) {
-                        mod.border(
-                            width = (renderConfig.frameBorderThicknessPx / 3).coerceIn(2, 10).dp,
-                            color = frameColor,
-                            shape = RoundedCornerShape((renderConfig.frameCornerRadiusPx / 2).coerceIn(0, 20).dp)
-                        )
-                    } else mod
-                }
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xFF060A14))
+                .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(14.dp))
+                .padding(vertical = 8.dp, horizontal = 8.dp),
+            contentAlignment = Alignment.Center
         ) {
-            val stageW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
-            val stageH = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
-            val latestStageW by rememberUpdatedState(stageW)
-            val latestStageH by rememberUpdatedState(stageH)
-
-            // Video layer with 1-finger pan + 2-finger pinch zoom + video-only mirror
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(Unit) {
-                        detectTransformGestures { _, pan, zoomChange, _ ->
-                            if (abs(zoomChange - 1f) > 0.001f || abs(pan.x) > 0.2f || abs(pan.y) > 0.2f) {
-                                isPanZoomDirty = true
-                                draftZoom = (draftZoom * zoomChange).coerceIn(0.6f, 3.5f)
-                                draftPanX = (draftPanX + pan.x / latestStageW).coerceIn(-0.45f, 0.45f)
-                                draftPanY = (draftPanY + pan.y / latestStageH).coerceIn(-0.45f, 0.45f)
+                    .fillMaxWidth()
+                    .heightIn(max = stageMaxHeight)
+                    .aspectRatio(previewAspect, matchHeightConstraintsFirst = previewAspect < 1.05f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(renderConfig.canvasBgColorHex.toInt()))
+            ) {
+                val stageW = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
+                val stageH = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+                val latestStageW by rememberUpdatedState(stageW)
+                val latestStageH by rememberUpdatedState(stageH)
+
+                // Exact TextureView sizing to match CropAndTransformGlEffect Fill vs Fit
+                val (tvWPx, tvHPx) = remember(stageW, stageH, videoAspect, previewAspect, scaleMode) {
+                    when (scaleMode) {
+                        ScaleFitMode.FILL_CROP -> {
+                            if (videoAspect > previewAspect) {
+                                (stageH * videoAspect) to stageH
+                            } else {
+                                stageW to (stageW / videoAspect)
+                            }
+                        }
+                        ScaleFitMode.FIT_BLUR, ScaleFitMode.FIT_SOLID -> {
+                            if (videoAspect > previewAspect) {
+                                stageW to (stageW / videoAspect)
+                            } else {
+                                (stageH * videoAspect) to stageH
                             }
                         }
                     }
-                    .graphicsLayer {
-                        scaleX = draftZoom * if (renderConfig.mirrorVideoOnly) -1f else 1f
-                        scaleY = draftZoom
-                        translationX = draftPanX * stageW
-                        translationY = draftPanY * stageH
-                    }
-            ) {
-                AndroidView(
-                    factory = { ctx ->
-                        PlayerView(ctx).apply {
-                            player = exoPlayer
-                            useController = false
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT
+                }
+                val tvWDp = with(density) { tvWPx.toDp() }
+                val tvHDp = with(density) { tvHPx.toDp() }
+
+                // Subtle frosted letterbox hint when FIT_BLUR is active
+                if (scaleMode == ScaleFitMode.FIT_BLUR) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(Color(0xFF111C33), Color(0xFF0A1020), Color(0xFF111C33))
+                                )
                             )
-                        }
-                    },
-                    update = { view ->
-                        view.resizeMode = if (ScaleFitMode.fromId(renderConfig.scaleFitModeId) == ScaleFitMode.FILL_CROP) {
-                            AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                        } else {
-                            AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
+                    )
+                }
 
-            // Draggable & Resizable Delogo Boxes (up to 4) — pure 120fps local state during drag!
-            draftBoxes.forEach { box ->
-                val isSelected = box.id == selectedBoxId
-                val xPx = (box.x * stageW).roundToInt()
-                val yPx = (box.y * stageH).roundToInt()
-                val wDp = with(density) { (box.w * stageW).toDp() }.coerceAtLeast(76.dp)
-                val hDp = with(density) { (box.h * stageH).toDp() }.coerceAtLeast(52.dp)
-
+                // TextureView video layer with 1-finger pan + 2-finger pinch zoom + video-only mirror
                 Box(
                     modifier = Modifier
-                        .offset { IntOffset(xPx, yPx) }
-                        .size(wDp, hDp)
-                        .background(
-                            color = if (isSelected) Color(0x5538BDF8) else Color(0x440F172A),
-                            shape = RoundedCornerShape(6.dp)
-                        )
-                        .border(
-                            width = if (isSelected) 2.5.dp else 1.5.dp,
-                            color = if (isSelected) Color(0xFF38BDF8) else Color(0xEEF59E0B),
-                            shape = RoundedCornerShape(6.dp)
-                        )
-                        .pointerInput(box.id) {
-                            var curX = 0f
-                            var curY = 0f
-                            detectDragGestures(
-                                onDragStart = {
-                                    isBoxGestureActive = true
-                                    latestOnDragActiveChanged(true)
-                                    latestOnSelectBox(box.id)
-                                    val found = draftBoxes.firstOrNull { it.id == box.id }
-                                    curX = found?.x ?: box.x
-                                    curY = found?.y ?: box.y
-                                },
-                                onDragEnd = {
-                                    isBoxGestureActive = false
-                                    latestOnDragActiveChanged(false)
-                                    latestOnUpdateBoxes(draftBoxes)
-                                },
-                                onDragCancel = {
-                                    isBoxGestureActive = false
-                                    latestOnDragActiveChanged(false)
-                                    latestOnUpdateBoxes(draftBoxes)
-                                }
-                            ) { change, drag ->
-                                change.consume()
-                                curX += drag.x / latestStageW
-                                curY += drag.y / latestStageH
-                                draftBoxes = draftBoxes.map { item ->
-                                    if (item.id == box.id) {
-                                        item.copy(x = curX, y = curY).clamped()
-                                    } else item
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTransformGestures { _, pan, zoomChange, _ ->
+                                if (abs(zoomChange - 1f) > 0.001f || abs(pan.x) > 0.2f || abs(pan.y) > 0.2f) {
+                                    isPanZoomDirty = true
+                                    draftZoom = (draftZoom * zoomChange).coerceIn(0.6f, 3.5f)
+                                    draftPanX = (draftPanX + pan.x / latestStageW).coerceIn(-0.45f, 0.45f)
+                                    draftPanY = (draftPanY + pan.y / latestStageH).coerceIn(-0.45f, 0.45f)
                                 }
                             }
                         }
+                        .graphicsLayer {
+                            scaleX = draftZoom * if (renderConfig.mirrorVideoOnly) -1f else 1f
+                            scaleY = draftZoom
+                            translationX = draftPanX * stageW
+                            translationY = draftPanY * stageH
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).apply {
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                                exoPlayer.setVideoTextureView(this)
+                                attachedTextureView = this
+                            }
+                        },
+                        update = { tv ->
+                            if (attachedTextureView !== tv) {
+                                exoPlayer.setVideoTextureView(tv)
+                                attachedTextureView = tv
+                            }
+                        },
+                        onRelease = { tv ->
+                            exoPlayer.clearVideoTextureView(tv)
+                            if (attachedTextureView === tv) attachedTextureView = null
+                        },
+                        modifier = Modifier.requiredSize(tvWDp, tvHDp)
+                    )
+                }
+
+                // Frame / Border visual preview (3-Layer StudioMax Living Glass OR Styled Border)
+                if (glassSpec != null) {
+                    LivingGlassPreviewOverlay(
+                        spec = glassSpec,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else if (frameStyle != FrameStyleMode.NONE) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .border(
+                                width = (renderConfig.frameBorderThicknessPx / 3).coerceIn(2, 10).dp,
+                                color = frameColor,
+                                shape = RoundedCornerShape((renderConfig.frameCornerRadiusPx / 2).coerceIn(0, 20).dp)
+                            )
+                    )
+                }
+
+                // Export Frame Guideline (crisp perimeter + 4 corner brackets + rule-of-thirds while panning)
+                ExportFrameGuidelineOverlay(
+                    showRuleOfThirds = isPanZoomDirty,
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                // Compact top-left Ratio + Fit/Fill badge
+                Surface(
+                    color = Color(0xB8080E1C),
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
                 ) {
                     Text(
-                        text = box.mode.id.uppercase(),
+                        text = "${ratioMode.label} · ${if (scaleMode == ScaleFitMode.FILL_CROP) "FILL" else "FIT"}",
+                        color = Color(0xFF7DD3FC),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+
+                // True-scale Delogo / Blur Boxes (down to 1.5% height) + Floating Outside Handles
+                val handleTouchPx = with(density) { 36.dp.toPx() }
+                val minHitHeightPx = with(density) { 28.dp.toPx() }
+                val labelHeightPx = with(density) { 18.dp.toPx() }
+
+                draftBoxes.forEach { box ->
+                    val isSelected = box.id == selectedBoxId
+                    val xPx = (box.x * stageW).roundToInt()
+                    val yPx = (box.y * stageH).roundToInt()
+                    val exactWPx = (box.w * stageW).coerceAtLeast(with(density) { 12.dp.toPx() })
+                    val exactHPx = (box.h * stageH).coerceAtLeast(with(density) { 4.dp.toPx() })
+                    val exactWDp = with(density) { exactWPx.toDp() }
+                    val exactHDp = with(density) { exactHPx.toDp() }
+
+                    // Visual Delogo box rendered at exact percentage width & height (zero 52dp inflation)
+                    Box(
+                        modifier = Modifier
+                            .offset { IntOffset(xPx, yPx) }
+                            .size(exactWDp, exactHDp)
+                            .background(
+                                color = if (isSelected) Color(0x5238BDF8) else Color(0x40F59E0B),
+                                shape = RoundedCornerShape(3.dp)
+                            )
+                            .border(
+                                width = if (isSelected) 2.dp else 1.25.dp,
+                                color = if (isSelected) Color(0xFF38BDF8) else Color(0xFFF59E0B),
+                                shape = RoundedCornerShape(3.dp)
+                            )
+                    )
+
+                    // Invisible comfortable drag hit target centered on the box (so even a 1.5% strip drags easily)
+                    val hitHPx = exactHPx.coerceAtLeast(minHitHeightPx)
+                    val hitWPx = exactWPx.coerceAtLeast(minHitHeightPx)
+                    val hitOffsetX = (xPx - ((hitWPx - exactWPx) / 2f)).roundToInt().coerceIn(0, (stageW - hitWPx).roundToInt().coerceAtLeast(0))
+                    val hitOffsetY = (yPx - ((hitHPx - exactHPx) / 2f)).roundToInt().coerceIn(0, (stageH - hitHPx).roundToInt().coerceAtLeast(0))
+                    Box(
+                        modifier = Modifier
+                            .offset { IntOffset(hitOffsetX, hitOffsetY) }
+                            .size(with(density) { hitWPx.toDp() }, with(density) { hitHPx.toDp() })
+                            .pointerInput("drag_${box.id}") {
+                                var curX = 0f
+                                var curY = 0f
+                                detectDragGestures(
+                                    onDragStart = {
+                                        isBoxGestureActive = true
+                                        latestOnDragActiveChanged(true)
+                                        latestOnSelectBox(box.id)
+                                        val found = draftBoxes.firstOrNull { it.id == box.id }
+                                        curX = found?.x ?: box.x
+                                        curY = found?.y ?: box.y
+                                    },
+                                    onDragEnd = {
+                                        isBoxGestureActive = false
+                                        latestOnDragActiveChanged(false)
+                                        latestOnUpdateBoxes(draftBoxes)
+                                    },
+                                    onDragCancel = {
+                                        isBoxGestureActive = false
+                                        latestOnDragActiveChanged(false)
+                                        latestOnUpdateBoxes(draftBoxes)
+                                    }
+                                ) { change, drag ->
+                                    change.consume()
+                                    curX += drag.x / latestStageW
+                                    curY += drag.y / latestStageH
+                                    draftBoxes = draftBoxes.map { item ->
+                                        if (item.id == box.id) {
+                                            item.copy(x = curX, y = curY).clamped()
+                                        } else item
+                                    }
+                                }
+                            }
+                    )
+
+                    // Floating Mode & Dimension pill outside top-left of box (or below if near top edge)
+                    val tagY = if (yPx > labelHeightPx + 4f) {
+                        (yPx - labelHeightPx - 2f).roundToInt()
+                    } else {
+                        (yPx + exactHPx + 3f).roundToInt().coerceAtMost((stageH - labelHeightPx).roundToInt().coerceAtLeast(0))
+                    }
+                    Text(
+                        text = "${box.mode.id.uppercase()} ${String.format("%.0f", box.w * 100f)}×${String.format("%.1f", box.h * 100f)}%",
                         color = Color.White,
-                        fontSize = 9.sp,
+                        fontSize = 8.5.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .background(Color(0xBB0A1020), RoundedCornerShape(4.dp))
+                            .offset { IntOffset(xPx.coerceIn(0, (stageW - 96f).roundToInt().coerceAtLeast(0)), tagY) }
+                            .background(Color(0xCC0A1020), RoundedCornerShape(4.dp))
                             .padding(horizontal = 4.dp, vertical = 1.dp)
                     )
-                    // Delete handle inside box bounds (top-right)
+
+                    // Floating Delete handle OUTSIDE top-right corner (clamped inside stage bounds)
+                    val delX = (xPx + exactWPx - handleTouchPx * 0.25f)
+                        .roundToInt()
+                        .coerceIn(0, (stageW - handleTouchPx).roundToInt().coerceAtLeast(0))
+                    val delY = (yPx - handleTouchPx * 0.78f)
+                        .roundToInt()
+                        .coerceIn(0, (stageH - handleTouchPx).roundToInt().coerceAtLeast(0))
+
                     IconButton(
                         onClick = {
                             val next = draftBoxes.filterNot { it.id == box.id }
@@ -326,23 +485,41 @@ fun InteractivePreviewStage(
                             latestOnUpdateBoxes(next)
                         },
                         modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .size(34.dp)
+                            .offset { IntOffset(delX, delY) }
+                            .size(36.dp)
                     ) {
                         Box(
                             modifier = Modifier
                                 .size(22.dp)
-                                .background(Color(0xEEEF4444), CircleShape),
+                                .background(Color(0xEEEF4444), CircleShape)
+                                .border(1.5.dp, Color(0xFF0A1020), CircleShape),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(Icons.Default.Close, contentDescription = "Remove Delogo Box", tint = Color.White, modifier = Modifier.size(13.dp))
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = "Remove Delogo Box",
+                                tint = Color.White,
+                                modifier = Modifier.size(12.dp)
+                            )
                         }
                     }
-                    // Resize corner handle inside box bounds (bottom-right, 44dp touch zone)
+
+                    // Floating Resize handle OUTSIDE bottom-right corner (separated from delete even on 1.5% strips)
+                    val resX = (xPx + exactWPx - handleTouchPx * 0.20f)
+                        .roundToInt()
+                        .coerceIn(0, (stageW - handleTouchPx).roundToInt().coerceAtLeast(0))
+                    val rawResY = (yPx + exactHPx - handleTouchPx * 0.20f).roundToInt()
+                    val minResY = if (abs(resX - delX) < handleTouchPx * 0.8f) {
+                        (delY + (handleTouchPx * 0.72f).roundToInt())
+                    } else 0
+                    val resY = rawResY
+                        .coerceAtLeast(minResY)
+                        .coerceIn(0, (stageH - handleTouchPx).roundToInt().coerceAtLeast(0))
+
                     Box(
                         modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .size(44.dp)
+                            .offset { IntOffset(resX, resY) }
+                            .size(36.dp)
                             .pointerInput("resize_${box.id}") {
                                 var curW = 0f
                                 var curH = 0f
@@ -372,120 +549,125 @@ fun InteractivePreviewStage(
                                     draftBoxes = draftBoxes.map { item ->
                                         if (item.id == box.id) {
                                             item.copy(
-                                                w = curW.coerceIn(0.06f, (1f - item.x).coerceAtLeast(0.06f)),
-                                                h = curH.coerceIn(0.05f, (1f - item.y).coerceAtLeast(0.05f))
+                                                w = curW.coerceIn(0.03f, (1f - item.x).coerceAtLeast(0.03f)),
+                                                h = curH.coerceIn(0.015f, (1f - item.y).coerceAtLeast(0.015f))
                                             ).clamped()
                                         } else item
                                     }
                                 }
                             },
-                        contentAlignment = Alignment.BottomEnd
+                        contentAlignment = Alignment.Center
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(26.dp)
+                                .size(24.dp)
                                 .background(Color(0xFFF59E0B), CircleShape)
                                 .border(1.5.dp, Color(0xFF0A1020), CircleShape),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(Icons.Default.OpenWith, contentDescription = "Resize Delogo Box", tint = Color.Black, modifier = Modifier.size(15.dp))
+                            Icon(
+                                Icons.Default.OpenWith,
+                                contentDescription = "Resize Delogo Box",
+                                tint = Color.Black,
+                                modifier = Modifier.size(13.dp)
+                            )
                         }
                     }
                 }
-            }
 
-            // Draggable Title Banner Preview (NOT mirrored, 120fps local state)
-            if (persistedTitle.enabled && (persistedTitle.text.isNotBlank() || persistedTitle.showEpisodeTag)) {
-                val combined = buildString {
-                    if (persistedTitle.showEpisodeTag) append(persistedTitle.formatEpisodeTag())
-                    if (persistedTitle.showEpisodeTag && persistedTitle.text.isNotBlank()) append(" · ")
-                    append(persistedTitle.text)
-                }
-                Surface(
-                    color = Color(persistedTitle.bgColorHex.toInt()).copy(alpha = persistedTitle.bgOpacity),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .offset {
-                            IntOffset(
-                                ((draftTitleX - 0.5f) * stageW).roundToInt(),
-                                ((draftTitleY - 0.5f) * stageH).roundToInt()
-                            )
-                        }
-                        .border(1.dp, Color(0x9938BDF8), RoundedCornerShape(10.dp))
-                        .pointerInput("title_drag") {
-                            detectDragGestures(
-                                onDragStart = {
-                                    isTitleDragging = true
-                                    latestOnDragActiveChanged(true)
-                                },
-                                onDragEnd = {
-                                    isTitleDragging = false
-                                    latestOnDragActiveChanged(false)
-                                    latestOnUpdateTitlePos(draftTitleX, draftTitleY)
-                                },
-                                onDragCancel = {
-                                    isTitleDragging = false
-                                    latestOnDragActiveChanged(false)
-                                    latestOnUpdateTitlePos(draftTitleX, draftTitleY)
-                                }
-                            ) { change, drag ->
-                                change.consume()
-                                draftTitleX = (draftTitleX + drag.x / latestStageW).coerceIn(0.10f, 0.90f)
-                                draftTitleY = (draftTitleY + drag.y / latestStageH).coerceIn(0.06f, 0.90f)
+                // Draggable Title Banner Preview (NOT mirrored, 120fps local state)
+                if (persistedTitle.enabled && (persistedTitle.text.isNotBlank() || persistedTitle.showEpisodeTag)) {
+                    val combined = buildString {
+                        if (persistedTitle.showEpisodeTag) append(persistedTitle.formatEpisodeTag())
+                        if (persistedTitle.showEpisodeTag && persistedTitle.text.isNotBlank()) append(" · ")
+                        append(persistedTitle.text)
+                    }
+                    Surface(
+                        color = Color(persistedTitle.bgColorHex.toInt()).copy(alpha = persistedTitle.bgOpacity),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .offset {
+                                IntOffset(
+                                    ((draftTitleX - 0.5f) * stageW).roundToInt(),
+                                    ((draftTitleY - 0.5f) * stageH).roundToInt()
+                                )
                             }
-                        }
-                ) {
-                    Text(
-                        text = combined,
-                        color = Color(persistedTitle.textColorHex.toInt()),
-                        fontSize = (persistedTitle.fontSizeSp * 0.55f).coerceIn(11f, 20f).sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
+                            .border(1.dp, Color(0x9938BDF8), RoundedCornerShape(10.dp))
+                            .pointerInput("title_drag") {
+                                detectDragGestures(
+                                    onDragStart = {
+                                        isTitleDragging = true
+                                        latestOnDragActiveChanged(true)
+                                    },
+                                    onDragEnd = {
+                                        isTitleDragging = false
+                                        latestOnDragActiveChanged(false)
+                                        latestOnUpdateTitlePos(draftTitleX, draftTitleY)
+                                    },
+                                    onDragCancel = {
+                                        isTitleDragging = false
+                                        latestOnDragActiveChanged(false)
+                                        latestOnUpdateTitlePos(draftTitleX, draftTitleY)
+                                    }
+                                ) { change, drag ->
+                                    change.consume()
+                                    draftTitleX = (draftTitleX + drag.x / latestStageW).coerceIn(0.10f, 0.90f)
+                                    draftTitleY = (draftTitleY + drag.y / latestStageH).coerceIn(0.06f, 0.90f)
+                                }
+                            }
+                    ) {
+                        Text(
+                            text = combined,
+                            color = Color(persistedTitle.textColorHex.toInt()),
+                            fontSize = (persistedTitle.fontSizeSp * 0.55f).coerceIn(11f, 20f).sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
                 }
-            }
 
-            // Draggable Subtitle Y Preview (NOT mirrored, 120fps local state)
-            if (renderConfig.subtitleEnabled) {
-                Surface(
-                    color = if (renderConfig.subtitleBoxEnabled) {
-                        Color(renderConfig.subtitleBoxColorHex.toInt()).copy(alpha = renderConfig.subtitleBoxOpacity)
-                    } else Color.Transparent,
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .offset { IntOffset(0, ((draftSubY - 0.5f) * stageH).roundToInt()) }
-                        .padding(horizontal = 14.dp)
-                        .pointerInput("subtitle_drag") {
-                            detectDragGestures(
-                                onDragStart = {
-                                    isSubDragging = true
-                                    latestOnDragActiveChanged(true)
-                                },
-                                onDragEnd = {
-                                    isSubDragging = false
-                                    latestOnDragActiveChanged(false)
-                                    latestOnUpdateSubtitleY(draftSubY)
-                                },
-                                onDragCancel = {
-                                    isSubDragging = false
-                                    latestOnDragActiveChanged(false)
-                                    latestOnUpdateSubtitleY(draftSubY)
+                // Draggable Subtitle Y Preview (NOT mirrored, 120fps local state)
+                if (renderConfig.subtitleEnabled) {
+                    Surface(
+                        color = if (renderConfig.subtitleBoxEnabled) {
+                            Color(renderConfig.subtitleBoxColorHex.toInt()).copy(alpha = renderConfig.subtitleBoxOpacity)
+                        } else Color.Transparent,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .offset { IntOffset(0, ((draftSubY - 0.5f) * stageH).roundToInt()) }
+                            .padding(horizontal = 14.dp)
+                            .pointerInput("subtitle_drag") {
+                                detectDragGestures(
+                                    onDragStart = {
+                                        isSubDragging = true
+                                        latestOnDragActiveChanged(true)
+                                    },
+                                    onDragEnd = {
+                                        isSubDragging = false
+                                        latestOnDragActiveChanged(false)
+                                        latestOnUpdateSubtitleY(draftSubY)
+                                    },
+                                    onDragCancel = {
+                                        isSubDragging = false
+                                        latestOnDragActiveChanged(false)
+                                        latestOnUpdateSubtitleY(draftSubY)
+                                    }
+                                ) { change, drag ->
+                                    change.consume()
+                                    draftSubY = (draftSubY + drag.y / latestStageH).coerceIn(0.12f, 0.92f)
                                 }
-                            ) { change, drag ->
-                                change.consume()
-                                draftSubY = (draftSubY + drag.y / latestStageH).coerceIn(0.12f, 0.92f)
                             }
-                        }
-                ) {
-                    Text(
-                        text = sampleSubtitle.ifBlank { "မြန်မာစာတန်း နမူနာ (အပေါ်/အောက် ဆွဲရွှေ့ပါ)" },
-                        color = Color(renderConfig.subtitleTextColorHex.toInt()),
-                        fontSize = (renderConfig.subtitleFontSizeSp * 0.65f).coerceIn(11f, 18f).sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
+                    ) {
+                        Text(
+                            text = sampleSubtitle.ifBlank { "မြန်မာစာတန်း နမူနာ (အပေါ်/အောက် ဆွဲရွှေ့ပါ)" },
+                            color = Color(renderConfig.subtitleTextColorHex.toInt()),
+                            fontSize = (renderConfig.subtitleFontSizeSp * 0.65f).coerceIn(11f, 18f).sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
         }
@@ -494,7 +676,7 @@ fun InteractivePreviewStage(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 6.dp),
+                .padding(top = 4.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -520,6 +702,128 @@ fun InteractivePreviewStage(
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+    }
+}
+
+/**
+ * Draws the exact StudioMax 3-layer Living Glass / Frosted Glass / Obsidian Glass frame geometry
+ * right on top of the live TextureView preview so users see Layer 1 (outer crisp rim),
+ * Layer 2 (frosted glass ring with rounded outer corners), and Layer 3 (inner rounded window rim).
+ */
+@Composable
+private fun LivingGlassPreviewOverlay(
+    spec: GlassFrameSpec,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val minDim = min(size.width, size.height).coerceAtLeast(1f)
+        val outerInset = if (spec.outerClearEnabled) spec.outerInset * minDim else 0f
+        val innerInset = spec.innerInset * minDim
+        val outerR = if (spec.outerClearEnabled) spec.outerCornerRadius * minDim else 0f
+        val innerR = spec.cornerRadius * minDim
+
+        val outerRect = Rect(
+            left = outerInset,
+            top = outerInset,
+            right = (size.width - outerInset).coerceAtLeast(outerInset + 1f),
+            bottom = (size.height - outerInset).coerceAtLeast(outerInset + 1f)
+        )
+        val innerRect = Rect(
+            left = innerInset,
+            top = innerInset,
+            right = (size.width - innerInset).coerceAtLeast(innerInset + 1f),
+            bottom = (size.height - innerInset).coerceAtLeast(innerInset + 1f)
+        )
+
+        // Layer 2: Even-Odd rounded glass ring between outerRect and innerRect
+        val ringPath = Path().apply {
+            fillType = PathFillType.EvenOdd
+            addRoundRect(RoundRect(outerRect, CornerRadius(outerR, outerR)))
+            addRoundRect(RoundRect(innerRect, CornerRadius(innerR, innerR)))
+        }
+        val ringBrush = when {
+            spec.darkTint >= 0.20f -> Brush.linearGradient(
+                listOf(Color(0x990A0F1A), Color(0x80182234), Color(0x99080D17))
+            )
+            spec.frostMix >= 0.05f -> Brush.linearGradient(
+                listOf(Color(0x70E2EEFF), Color(0x52B8D4F8), Color(0x70D6E6FF))
+            )
+            else -> Brush.linearGradient(
+                listOf(Color(0x52FFFFFF), Color(0x36CBE4FF), Color(0x4ADBEAFE))
+            )
+        }
+        drawPath(path = ringPath, brush = ringBrush)
+
+        // Subtle outer edge refraction line separating Layer 1 (clear video) from Layer 2 (glass ring)
+        if (spec.outerClearEnabled) {
+            drawRoundRect(
+                color = Color.White.copy(alpha = if (spec.darkTint >= 0.20f) 0.22f else 0.34f),
+                topLeft = outerRect.topLeft,
+                size = outerRect.size,
+                cornerRadius = CornerRadius(outerR, outerR),
+                style = Stroke(width = 1.dp.toPx())
+            )
+        }
+
+        // Layer 3: Inner rounded window soft luminous rim
+        val rimAlpha = (spec.rimStrength * 1.4f).coerceIn(0.22f, 0.72f)
+        drawRoundRect(
+            color = Color(0xFFF1F7FF).copy(alpha = rimAlpha),
+            topLeft = innerRect.topLeft,
+            size = innerRect.size,
+            cornerRadius = CornerRadius(innerR, innerR),
+            style = Stroke(width = 1.5.dp.toPx())
+        )
+    }
+}
+
+/**
+ * Crisp Export Frame Guideline showing the exact output aspect ratio boundary with L-shaped corner brackets.
+ */
+@Composable
+private fun ExportFrameGuidelineOverlay(
+    showRuleOfThirds: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val strokePx = 1.25.dp.toPx()
+        val cornerStrokePx = 2.5.dp.toPx()
+        val arm = min(size.width, size.height).times(0.08f).coerceIn(10.dp.toPx(), 18.dp.toPx())
+        val pad = strokePx
+
+        // Outer export perimeter hairline
+        drawRect(
+            color = Color(0x8838BDF8),
+            topLeft = Offset(pad, pad),
+            size = Size(size.width - pad * 2, size.height - pad * 2),
+            style = Stroke(width = strokePx)
+        )
+
+        // 4 bright L-shaped corner brackets
+        val bracketColor = Color(0xEE7DD3FC)
+        // Top-left
+        drawLine(bracketColor, Offset(pad, pad), Offset(pad + arm, pad), cornerStrokePx, StrokeCap.Round)
+        drawLine(bracketColor, Offset(pad, pad), Offset(pad, pad + arm), cornerStrokePx, StrokeCap.Round)
+        // Top-right
+        drawLine(bracketColor, Offset(size.width - pad, pad), Offset(size.width - pad - arm, pad), cornerStrokePx, StrokeCap.Round)
+        drawLine(bracketColor, Offset(size.width - pad, pad), Offset(size.width - pad, pad + arm), cornerStrokePx, StrokeCap.Round)
+        // Bottom-left
+        drawLine(bracketColor, Offset(pad, size.height - pad), Offset(pad + arm, size.height - pad), cornerStrokePx, StrokeCap.Round)
+        drawLine(bracketColor, Offset(pad, size.height - pad), Offset(pad, size.height - pad - arm), cornerStrokePx, StrokeCap.Round)
+        // Bottom-right
+        drawLine(bracketColor, Offset(size.width - pad, size.height - pad), Offset(size.width - pad - arm, size.height - pad), cornerStrokePx, StrokeCap.Round)
+        drawLine(bracketColor, Offset(size.width - pad, size.height - pad), Offset(size.width - pad, size.height - pad - arm), cornerStrokePx, StrokeCap.Round)
+
+        // Rule-of-thirds composition lines while actively panning/zooming
+        if (showRuleOfThirds) {
+            val gridColor = Color(0x55FFFFFF)
+            val w3 = size.width / 3f
+            val h3 = size.height / 3f
+            drawLine(gridColor, Offset(w3, 0f), Offset(w3, size.height), 0.75.dp.toPx())
+            drawLine(gridColor, Offset(w3 * 2f, 0f), Offset(w3 * 2f, size.height), 0.75.dp.toPx())
+            drawLine(gridColor, Offset(0f, h3), Offset(size.width, h3), 0.75.dp.toPx())
+            drawLine(gridColor, Offset(0f, h3 * 2f), Offset(size.width, h3 * 2f), 0.75.dp.toPx())
         }
     }
 }

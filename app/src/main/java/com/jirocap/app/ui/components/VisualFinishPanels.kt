@@ -188,14 +188,16 @@ private fun DelogoPanel(
                 }
             }
 
-            Text("${JiroStrings.pick(lang, "အကျယ် (Width)", "Width")}: ${(activeBox.w * 100).roundToInt()}% · ${JiroStrings.pick(lang, "အမြင့် (Height)", "Height")}: ${(activeBox.h * 100).roundToInt()}%")
+            Text(
+                "${JiroStrings.pick(lang, "အကျယ် (Width)", "Width")}: ${String.format("%.1f", activeBox.w * 100f)}% · ${JiroStrings.pick(lang, "အမြင့် (Height)", "Height")}: ${String.format("%.1f", activeBox.h * 100f)}%"
+            )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 Slider(
                     value = activeBox.w,
                     onValueChange = { v ->
                         onUpdateBoxes(boxes.map { if (it.id == activeBox.id) it.copy(w = v).clamped() else it })
                     },
-                    valueRange = 0.05f..1.0f,
+                    valueRange = 0.03f..1.0f,
                     modifier = Modifier.weight(1f)
                 )
                 Slider(
@@ -203,7 +205,7 @@ private fun DelogoPanel(
                     onValueChange = { v ->
                         onUpdateBoxes(boxes.map { if (it.id == activeBox.id) it.copy(h = v).clamped() else it })
                     },
-                    valueRange = 0.04f..0.80f,
+                    valueRange = 0.015f..0.80f,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -307,18 +309,31 @@ private fun FrameBorderPanel(
             )
         }
     }
-    Text("${JiroStrings.pick(lang, "ဘောင်အထူ", "Border Thickness")}: ${cfg.frameBorderThicknessPx} px")
-    Slider(
-        value = cfg.frameBorderThicknessPx.toFloat(),
-        onValueChange = { v -> onUpdateConfig { it.copy(frameBorderThicknessPx = v.roundToInt()) } },
-        valueRange = 4f..36f
-    )
-    Text("${JiroStrings.pick(lang, "ထောင့်ဝိုင်း (Corner Radius)", "Corner Radius")}: ${cfg.frameCornerRadiusPx} px")
-    Slider(
-        value = cfg.frameCornerRadiusPx.toFloat(),
-        onValueChange = { v -> onUpdateConfig { it.copy(frameCornerRadiusPx = v.roundToInt()) } },
-        valueRange = 0f..56f
-    )
+    val selectedFrame = FrameStyleMode.fromId(cfg.frameStyleId)
+    if (selectedFrame.isGlassShader) {
+        Text(
+            JiroStrings.pick(
+                lang,
+                "3-Layer Living Glass Shader: အပြင် 1.0x ကြည်လင်အနား + အလယ် 1.32x 21-tap Blur ဖန်သားဘောင် + အတွင်း Rounded Window",
+                "3-Layer Living Glass Shader: 1.0x crisp outer rim + 1.32x 21-tap Gaussian blur glass ring + rounded inner window"
+            ),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    } else if (selectedFrame != FrameStyleMode.NONE) {
+        Text("${JiroStrings.pick(lang, "ဘောင်အထူ", "Border Thickness")}: ${cfg.frameBorderThicknessPx} px")
+        Slider(
+            value = cfg.frameBorderThicknessPx.toFloat(),
+            onValueChange = { v -> onUpdateConfig { it.copy(frameBorderThicknessPx = v.roundToInt()) } },
+            valueRange = 4f..36f
+        )
+        Text("${JiroStrings.pick(lang, "ထောင့်ဝိုင်း (Corner Radius)", "Corner Radius")}: ${cfg.frameCornerRadiusPx} px")
+        Slider(
+            value = cfg.frameCornerRadiusPx.toFloat(),
+            onValueChange = { v -> onUpdateConfig { it.copy(frameCornerRadiusPx = v.roundToInt()) } },
+            valueRange = 0f..56f
+        )
+    }
 }
 
 @Composable

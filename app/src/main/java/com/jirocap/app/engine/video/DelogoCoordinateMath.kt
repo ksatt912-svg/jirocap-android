@@ -84,16 +84,16 @@ object DelogoCoordinateMath {
         val vCropped0 = rawMinY.coerceIn(0f, 1f)
         val vCropped1 = rawMaxY.coerceIn(0f, 1f)
 
-        val x0 = (cL + uCropped0 * (cR - cL)).coerceIn(0f, 0.98f)
+        val x0 = (cL + uCropped0 * (cR - cL)).coerceIn(0f, 0.97f)
         val x1 = (cL + uCropped1 * (cR - cL)).coerceIn(x0 + 0.02f, 1f)
-        val y0 = (cT + vCropped0 * (cB - cT)).coerceIn(0f, 0.98f)
-        val y1 = (cT + vCropped1 * (cB - cT)).coerceIn(y0 + 0.02f, 1f)
+        val y0 = (cT + vCropped0 * (cB - cT)).coerceIn(0f, 0.985f)
+        val y1 = (cT + vCropped1 * (cB - cT)).coerceIn(y0 + 0.015f, 1f)
 
         return sanitizedBox.copy(
             x = x0,
             y = y0,
             w = (x1 - x0).coerceAtLeast(0.02f),
-            h = (y1 - y0).coerceAtLeast(0.02f)
+            h = (y1 - y0).coerceAtLeast(0.015f)
         ).clamped()
     }
 

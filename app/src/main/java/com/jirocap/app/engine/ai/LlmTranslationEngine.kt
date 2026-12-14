@@ -59,8 +59,9 @@ object LlmTranslationEngine {
     }
 
     /**
-     * Rotates through ALL configured Gemini keys (up to 20+) for the primary model,
-     * and falls back to `geminiFallbackModel` across available keys whenever the primary model fails.
+     * Rotates cleanly through ALL configured Gemini keys (unlimited) for the primary model,
+     * tracking per-(key, model) cooldowns on 429/503 and skipping dead 401/403 keys,
+     * and seamlessly falls back through fallback models on 404 / quota-zero / exhaustion.
      */
     private suspend fun callGeminiWithRotation(
         prompt: String,
@@ -69,17 +70,20 @@ object LlmTranslationEngine {
     ): String {
         val keys = settings.geminiKeyList()
         require(keys.isNotEmpty()) { "Gemini API Key မရှိပါ။ Settings ထဲမှာ Key ထည့်ပါ။" }
-        val models = listOf(settings.geminiTextModel, settings.geminiFallbackModel)
+        val models = (listOf(settings.geminiTextModel, settings.geminiFallbackModel) + GeminiModelCatalog.defaultTextFallbackChain)
             .map { it.trim() }
-            .filter { it.isNotBlank() }
+            .filter { it.isNotBlank() && it != "gemini-2.0-flash" }
             .distinct()
-            .ifEmpty { listOf("gemini-2.5-flash") }
 
         var lastError: Throwable? = null
         for (model in models) {
+            val triedForModel = LinkedHashSet<String>()
+            var quotaZeroHits = 0
             val attemptsForModel = keys.size.coerceAtLeast(1)
             for (attempt in 0 until attemptsForModel) {
-                val key = ApiKeyRotator.pickNextKey(keys) ?: keys[attempt % keys.size]
+                val key = ApiKeyRotator.pickNextKey(keys, model = model, excludeKeys = triedForModel)
+                    ?: keys[attempt % keys.size]
+                triedForModel.add(key)
                 try {
                     return callGeminiSingle(key, model, prompt, mediaParts)
                 } catch (ce: CancellationException) {
@@ -87,18 +91,39 @@ object LlmTranslationEngine {
                 } catch (t: Throwable) {
                     lastError = t
                     val msg = t.message.orEmpty()
-                    if (msg.contains("429") || msg.contains("RESOURCE_EXHAUSTED")) {
-                        ApiKeyRotator.markRateLimited(key)
-                        DiagnosticsLogger.log("Gemini", "[$model] Key rate limited (429), rotating to next key")
-                        delay(350L)
-                    } else if (msg.contains("401") || msg.contains("403") || msg.contains("API_KEY_INVALID")) {
-                        ApiKeyRotator.markInvalid(key)
-                        DiagnosticsLogger.log("Gemini", "[$model] Key rejected ($msg), skipping")
-                    } else if (msg.contains("404") || msg.contains("not found", ignoreCase = true)) {
-                        DiagnosticsLogger.warn("Gemini", "Model $model unavailable, trying fallback model")
-                        break
-                    } else {
-                        delay(500L)
+                    when {
+                        msg.contains("429") || msg.contains("RESOURCE_EXHAUSTED") -> {
+                            if (ApiKeyRotator.isQuotaZeroError(msg)) {
+                                ApiKeyRotator.markRateLimited(key, model = model, cooldownMs = 1_800_000L)
+                                quotaZeroHits++
+                                DiagnosticsLogger.warn("Gemini", "[$model] Free tier limit=0 on key, rotating")
+                                if (quotaZeroHits >= minOf(keys.size, 3)) {
+                                    DiagnosticsLogger.warn("Gemini", "[$model] limit=0 across keys -> switching to fallback model")
+                                    break
+                                }
+                            } else {
+                                ApiKeyRotator.markRateLimited(key, model = model, cooldownMs = 60_000L)
+                                DiagnosticsLogger.log("Gemini", "[$model] Key rate limited (429), rotating to next key")
+                                delay(250L)
+                            }
+                        }
+                        msg.contains("503") || msg.contains("UNAVAILABLE") -> {
+                            ApiKeyRotator.markOverloaded(key, model = model, cooldownMs = 15_000L)
+                            DiagnosticsLogger.warn("Gemini", "[$model] High demand (503), rotating key/model")
+                            if (attempt >= minOf(keys.size - 1, 1)) break
+                            delay(250L)
+                        }
+                        msg.contains("401") || msg.contains("403") || msg.contains("API_KEY_INVALID") -> {
+                            ApiKeyRotator.markInvalid(key)
+                            DiagnosticsLogger.log("Gemini", "[$model] Key rejected, skipping")
+                        }
+                        msg.contains("404") || msg.contains("not found", ignoreCase = true) -> {
+                            DiagnosticsLogger.warn("Gemini", "Model $model unavailable (404), trying fallback model")
+                            break
+                        }
+                        else -> {
+                            delay(350L)
+                        }
                     }
                 }
             }

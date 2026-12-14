@@ -33,6 +33,12 @@ fun JiroCapRoot(viewModel: MainViewModel) {
     val projects by viewModel.projects.collectAsState()
     val voices by viewModel.voiceProfiles.collectAsState()
     val banner by viewModel.statusBanner.collectAsState()
+    val previewState by viewModel.voicePreviewState.collectAsState()
+    val fetchedModels by viewModel.fetchedGeminiModels.collectAsState()
+    val isFetchingModels by viewModel.isFetchingModels.collectAsState()
+    val isTestingKeys by viewModel.isTestingKeys.collectAsState()
+    val keyTestSummary by viewModel.keyTestSummary.collectAsState()
+    val settingsSavedAtMs by viewModel.settingsSavedAtMs.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val lang = settings.uiLanguage
 
@@ -92,12 +98,24 @@ fun JiroCapRoot(viewModel: MainViewModel) {
                 2 -> VoicesScreen(
                     lang = lang,
                     voices = voices,
+                    voxServerUrl = settings.voxCpmEndpointUrl,
+                    previewState = previewState,
+                    onPreviewVoice = { viewModel.previewVoice(it) },
+                    onPlayVoxRef = { viewModel.playVoxReferenceClip(it) },
+                    onStopPreview = { viewModel.stopVoicePreview() },
                     onDownloadNara = { viewModel.downloadNaraVoicePack(it) },
                     onImportVoxRef = { id, uri -> viewModel.importVoxCpmReferenceUri(id, uri) }
                 )
                 3 -> SettingsScreen(
                     settings = settings,
-                    onUpdateSettings = { viewModel.updateSettings(it) },
+                    fetchedModels = fetchedModels,
+                    isFetchingModels = isFetchingModels,
+                    isTestingKeys = isTestingKeys,
+                    keyTestSummary = keyTestSummary,
+                    settingsSavedAtMs = settingsSavedAtMs,
+                    onSaveSettings = { viewModel.saveSettingsExplicit(it) },
+                    onTestGeminiKeys = { raw, model -> viewModel.testGeminiApiKeys(raw, model) },
+                    onFetchAvailableModels = { raw -> viewModel.fetchAvailableGeminiModels(raw) },
                     onClearCache = { viewModel.clearRenderCache() }
                 )
             }

@@ -13,8 +13,14 @@ import com.jirocap.app.data.local.SegmentEntity
 import com.jirocap.app.data.local.VoiceProfileEntity
 import com.jirocap.app.data.local.WorkflowMode
 import com.jirocap.app.data.settings.AppSettings
+import com.jirocap.app.engine.ai.ApiKeyRotator
+import com.jirocap.app.engine.ai.FetchedGeminiModels
+import com.jirocap.app.engine.ai.GeminiModelCatalog
+import com.jirocap.app.engine.ai.KeyTestSummary
 import com.jirocap.app.engine.ai.OcrScriptLanguage
 import com.jirocap.app.engine.tts.NaraTtsClient
+import com.jirocap.app.engine.tts.VoicePreviewManager
+import com.jirocap.app.engine.tts.VoicePreviewUiState
 import com.jirocap.app.util.DiagnosticsLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -69,6 +75,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+
+    private val voicePreviewManager = VoicePreviewManager(app, viewModelScope)
+    val voicePreviewState: StateFlow<VoicePreviewUiState> = voicePreviewManager.state
+
+    private val _fetchedGeminiModels = MutableStateFlow<FetchedGeminiModels?>(null)
+    val fetchedGeminiModels: StateFlow<FetchedGeminiModels?> = _fetchedGeminiModels.asStateFlow()
+
+    private val _isFetchingModels = MutableStateFlow(false)
+    val isFetchingModels: StateFlow<Boolean> = _isFetchingModels.asStateFlow()
+
+    private val _isTestingKeys = MutableStateFlow(false)
+    val isTestingKeys: StateFlow<Boolean> = _isTestingKeys.asStateFlow()
+
+    private val _keyTestSummary = MutableStateFlow<KeyTestSummary?>(null)
+    val keyTestSummary: StateFlow<KeyTestSummary?> = _keyTestSummary.asStateFlow()
+
+    private val _settingsSavedAtMs = MutableStateFlow<Long?>(null)
+    val settingsSavedAtMs: StateFlow<Long?> = _settingsSavedAtMs.asStateFlow()
 
     fun selectTab(index: Int) {
         _activeTab.value = index.coerceIn(0, 3)
@@ -295,6 +319,76 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateSettings(transform: (AppSettings) -> AppSettings) {
         viewModelScope.launch(Dispatchers.IO) { settingsStore.update(transform) }
+    }
+
+    fun saveSettingsExplicit(nextSettings: AppSettings) {
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.update { nextSettings }
+            ApiKeyRotator.clearCooldowns()
+            val count = nextSettings.geminiKeyList().size
+            _settingsSavedAtMs.value = System.currentTimeMillis()
+            DiagnosticsLogger.success("Settings", "Saved settings ($count Gemini keys)")
+        }
+    }
+
+    fun testGeminiApiKeys(rawKeys: String, textModel: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isTestingKeys.value = true
+            _keyTestSummary.value = null
+            try {
+                val parsed = AppSettings(geminiKeysRaw = rawKeys).geminiKeyList()
+                val result = GeminiModelCatalog.testApiKeys(parsed, textModel)
+                _keyTestSummary.value = result
+                DiagnosticsLogger.info("Settings", "Key test: ${result.detail}")
+            } catch (t: Throwable) {
+                _keyTestSummary.value = KeyTestSummary(false, 0, 0, "Test error: ${t.message}")
+            } finally {
+                _isTestingKeys.value = false
+            }
+        }
+    }
+
+    fun fetchAvailableGeminiModels(rawKeys: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            _isFetchingModels.value = true
+            try {
+                val parsed = AppSettings(geminiKeysRaw = rawKeys).geminiKeyList()
+                val fetched = GeminiModelCatalog.fetchAvailableModels(parsed)
+                _fetchedGeminiModels.value = fetched
+                _statusBanner.value = "Loaded ${fetched.textModels.size} text & ${fetched.ttsModels.size} TTS models"
+                DiagnosticsLogger.success(
+                    "Settings",
+                    "Fetched ${fetched.totalCount} models via key #${fetched.usedKeyIndex}"
+                )
+            } catch (t: Throwable) {
+                _statusBanner.value = "Fetch models failed: ${t.message}"
+                DiagnosticsLogger.warn("Settings", "Fetch models failed: ${t.message}")
+            } finally {
+                _isFetchingModels.value = false
+            }
+        }
+    }
+
+    fun previewVoice(profile: VoiceProfileEntity, ratePercent: Int = 0, pitchHz: Int = 0) {
+        voicePreviewManager.previewVoice(
+            profile = profile,
+            settings = settings.value,
+            ratePercent = ratePercent,
+            pitchHz = pitchHz
+        )
+    }
+
+    fun playVoxReferenceClip(profile: VoiceProfileEntity) {
+        voicePreviewManager.playReferenceClip(profile)
+    }
+
+    fun stopVoicePreview() {
+        voicePreviewManager.stop()
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        voicePreviewManager.release()
     }
 
     fun clearRenderCache() {

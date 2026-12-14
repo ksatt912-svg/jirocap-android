@@ -15,7 +15,7 @@ import com.jirocap.app.data.local.RenderConfigEntity
  * Per-clip effects:
  *   1. DelogoGlEffect (in raw source coordinates via inverse-affine mapping)
  *   2. CropAndTransformGlEffect (aspect ratio, Fit/Fill, zoom/pan, video-only mirror, optional Freeze-Zoom)
- *   3. GlassFrameGlEffect (if glass style chosen)
+ *   3. LivingGlassFrameGlEffect (StudioMax 3-layer glass frame if glass style chosen)
  * Composition-level effects (global timeline PTS):
  *   4. StyledFrameOverlay + TitleBannerOverlay + SubtitleBurnOverlay (crisp at final export resolution, never mirrored)
  */
@@ -55,10 +55,11 @@ object RenderEffectBuilder {
             clipDurationUs = clipDurationUs
         )
 
-        // 3. Glass Frame GPU shader (if glass style chosen)
+        // 3. StudioMax 3-layer Living Glass Frame GPU shader (if glass style chosen)
         val frameStyle = FrameStyleMode.fromId(renderConfig.frameStyleId)
-        if (frameStyle.isGlassShader) {
-            effects += GlassFrameGlEffect(frameStyle)
+        val glassSpec = GlassFrameSpec.forStyle(frameStyle)
+        if (glassSpec != null) {
+            effects += LivingGlassFrameGlEffect(glassSpec)
         }
 
         return effects

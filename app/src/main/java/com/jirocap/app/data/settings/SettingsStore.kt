@@ -17,9 +17,9 @@ private val Context.jiroDataStore by preferencesDataStore(name = "jirocap_settin
 
 data class AppSettings(
     val geminiKeysRaw: String = "",
-    val geminiTextModel: String = "gemini-2.5-flash",
-    val geminiFallbackModel: String = "gemini-2.0-flash",
-    val geminiTtsModel: String = "gemini-2.5-flash-preview-tts",
+    val geminiTextModel: String = DEFAULT_GEMINI_TEXT_MODEL,
+    val geminiFallbackModel: String = DEFAULT_GEMINI_FALLBACK_MODEL,
+    val geminiTtsModel: String = DEFAULT_GEMINI_TTS_MODEL,
     val deepSeekApiKey: String = "",
     val openRouterApiKey: String = "",
     val openRouterModel: String = "google/gemini-2.5-flash",
@@ -33,13 +33,19 @@ data class AppSettings(
     val defaultExportResolution: String = ExportResolution.HD_720P.id,
     val defaultFairUseKeepPercent: Int = 55
 ) {
+    /** Unlimited Gemini API keys parsed from newlines, commas, or semicolons. */
     fun geminiKeyList(): List<String> =
         geminiKeysRaw
             .split("\n", ",", ";")
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .distinct()
-            .take(20)
+
+    companion object {
+        const val DEFAULT_GEMINI_TEXT_MODEL = "gemini-3.5-flash-lite"
+        const val DEFAULT_GEMINI_FALLBACK_MODEL = "gemini-flash-lite-latest"
+        const val DEFAULT_GEMINI_TTS_MODEL = "gemini-3.8-flash-tts"
+    }
 }
 
 class SettingsStore(private val context: Context) {
@@ -63,11 +69,18 @@ class SettingsStore(private val context: Context) {
     }
 
     val settingsFlow: Flow<AppSettings> = context.jiroDataStore.data.map { p ->
+        val rawFallback = p[Keys.GEMINI_FALLBACK_MODEL]
+        val migratedFallback = when {
+            rawFallback.isNullOrBlank() || rawFallback == "gemini-2.0-flash" -> AppSettings.DEFAULT_GEMINI_FALLBACK_MODEL
+            else -> rawFallback
+        }
         AppSettings(
             geminiKeysRaw = p[Keys.GEMINI_KEYS].orEmpty(),
-            geminiTextModel = p[Keys.GEMINI_TEXT_MODEL] ?: "gemini-2.5-flash",
-            geminiFallbackModel = p[Keys.GEMINI_FALLBACK_MODEL] ?: "gemini-2.0-flash",
-            geminiTtsModel = p[Keys.GEMINI_TTS_MODEL] ?: "gemini-2.5-flash-preview-tts",
+            geminiTextModel = p[Keys.GEMINI_TEXT_MODEL]?.takeIf { it.isNotBlank() && it != "gemini-2.0-flash" }
+                ?: AppSettings.DEFAULT_GEMINI_TEXT_MODEL,
+            geminiFallbackModel = migratedFallback,
+            geminiTtsModel = p[Keys.GEMINI_TTS_MODEL]?.takeIf { it.isNotBlank() }
+                ?: AppSettings.DEFAULT_GEMINI_TTS_MODEL,
             deepSeekApiKey = p[Keys.DEEPSEEK_KEY].orEmpty(),
             openRouterApiKey = p[Keys.OPENROUTER_KEY].orEmpty(),
             openRouterModel = p[Keys.OPENROUTER_MODEL] ?: "google/gemini-2.5-flash",
@@ -89,9 +102,9 @@ class SettingsStore(private val context: Context) {
         val next = transform(getSnapshot())
         context.jiroDataStore.edit { p ->
             p[Keys.GEMINI_KEYS] = next.geminiKeysRaw
-            p[Keys.GEMINI_TEXT_MODEL] = next.geminiTextModel
-            p[Keys.GEMINI_FALLBACK_MODEL] = next.geminiFallbackModel
-            p[Keys.GEMINI_TTS_MODEL] = next.geminiTtsModel
+            p[Keys.GEMINI_TEXT_MODEL] = next.geminiTextModel.trim().ifBlank { AppSettings.DEFAULT_GEMINI_TEXT_MODEL }
+            p[Keys.GEMINI_FALLBACK_MODEL] = next.geminiFallbackModel.trim().ifBlank { AppSettings.DEFAULT_GEMINI_FALLBACK_MODEL }
+            p[Keys.GEMINI_TTS_MODEL] = next.geminiTtsModel.trim().ifBlank { AppSettings.DEFAULT_GEMINI_TTS_MODEL }
             p[Keys.DEEPSEEK_KEY] = next.deepSeekApiKey
             p[Keys.OPENROUTER_KEY] = next.openRouterApiKey
             p[Keys.OPENROUTER_MODEL] = next.openRouterModel

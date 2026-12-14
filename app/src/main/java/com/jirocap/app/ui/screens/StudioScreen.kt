@@ -12,12 +12,18 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -49,6 +55,9 @@ import com.jirocap.app.data.local.VoiceProfileEntity
 import com.jirocap.app.data.local.WorkflowMode
 import com.jirocap.app.engine.ai.OcrScriptLanguage
 import com.jirocap.app.engine.tts.TtsOrchestrator
+import com.jirocap.app.engine.tts.VoicePreviewManager
+import com.jirocap.app.engine.tts.VoicePreviewPhase
+import com.jirocap.app.engine.tts.VoicePreviewUiState
 import com.jirocap.app.ui.MainViewModel
 import com.jirocap.app.ui.components.InteractivePreviewStage
 import com.jirocap.app.ui.components.VisualFinishPanels
@@ -64,6 +73,8 @@ fun StudioScreen(
     val segments by viewModel.activeSegments.collectAsState()
     val renderCfg by viewModel.activeRenderConfig.collectAsState()
     val voices by viewModel.voiceProfiles.collectAsState()
+    val settings by viewModel.settings.collectAsState()
+    val previewState by viewModel.voicePreviewState.collectAsState()
     val progress by viewModel.orchestrator.progress.collectAsState()
     val seekMs by viewModel.previewSeekMs.collectAsState()
 
@@ -228,8 +239,13 @@ fun StudioScreen(
                 project = activeProject,
                 renderConfig = cfg,
                 voices = voices,
+                voxServerUrl = settings.voxCpmEndpointUrl,
+                previewState = previewState,
                 isBusy = progress.isRunning,
                 onUpdateConfig = { viewModel.updateActiveRenderConfig(it) },
+                onPreviewVoice = { profile -> viewModel.previewVoice(profile, cfg.ttsRatePercent, cfg.ttsPitchHz) },
+                onPlayVoxRef = { profile -> viewModel.playVoxReferenceClip(profile) },
+                onStopPreview = { viewModel.stopVoicePreview() },
                 onSynthesize = { viewModel.runVoice() },
                 onImportOwnVoice = { ownVoicePicker.launch("audio/*") },
                 onNext = { currentStep = 4 }
@@ -504,8 +520,13 @@ private fun Step4VoicePanel(
     project: ProjectEntity,
     renderConfig: RenderConfigEntity,
     voices: List<VoiceProfileEntity>,
+    voxServerUrl: String,
+    previewState: VoicePreviewUiState,
     isBusy: Boolean,
     onUpdateConfig: ((RenderConfigEntity) -> RenderConfigEntity) -> Unit,
+    onPreviewVoice: (VoiceProfileEntity) -> Unit,
+    onPlayVoxRef: (VoiceProfileEntity) -> Unit,
+    onStopPreview: () -> Unit,
     onSynthesize: () -> Unit,
     onImportOwnVoice: () -> Unit,
     onNext: () -> Unit
@@ -561,6 +582,14 @@ private fun Step4VoicePanel(
             }
 
             if (filteredVoices.isNotEmpty()) {
+                val selectedProfile = filteredVoices.firstOrNull { it.voiceCode == renderConfig.ttsVoiceId }
+                    ?: filteredVoices.first()
+                val sampleKey = VoicePreviewManager.sampleKey(selectedProfile.id)
+                val refKey = VoicePreviewManager.refKey(selectedProfile.id)
+                val isSampleLoading = previewState.activeKey == sampleKey && previewState.phase == VoicePreviewPhase.LOADING
+                val isSamplePlaying = previewState.activeKey == sampleKey && previewState.phase == VoicePreviewPhase.PLAYING
+                val isRefPlaying = previewState.activeKey == refKey && previewState.phase == VoicePreviewPhase.PLAYING
+
                 Text(JiroStrings.pick(lang, "အသံ ရွေးပါ", "Select Voice"), fontWeight = FontWeight.SemiBold)
                 Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     filteredVoices.forEach { v ->
@@ -570,6 +599,56 @@ private fun Step4VoicePanel(
                             label = { Text(v.displayName) }
                         )
                     }
+                }
+
+                // Live ▶ Preview / ⏹ Stop audition bar right inside Step 4
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            if (isSampleLoading || isSamplePlaying) onStopPreview() else onPreviewVoice(selectedProfile)
+                        },
+                        enabled = activeEngine != TtsEngineType.VOXCPM2 || voxServerUrl.isNotBlank(),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        when {
+                            isSampleLoading -> CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            isSamplePlaying -> Icon(Icons.Default.Stop, contentDescription = "Stop", modifier = Modifier.size(16.dp))
+                            else -> Icon(Icons.Default.PlayArrow, contentDescription = "Preview", modifier = Modifier.size(16.dp))
+                        }
+                        Spacer(Modifier.size(6.dp))
+                        Text(
+                            JiroStrings.pick(
+                                lang,
+                                if (isSamplePlaying) "⏹ ရပ်မည်" else if (activeEngine == TtsEngineType.VOXCPM2) "▶ Clone စမ်းနားထောင်" else "▶ အသံစမ်းနားထောင်",
+                                if (isSamplePlaying) "⏹ Stop Preview" else if (activeEngine == TtsEngineType.VOXCPM2) "▶ Preview Clone" else "▶ Preview Voice"
+                            )
+                        )
+                    }
+                    if (activeEngine == TtsEngineType.VOXCPM2) {
+                        OutlinedButton(
+                            onClick = { if (isRefPlaying) onStopPreview() else onPlayVoxRef(selectedProfile) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = if (isRefPlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.size(4.dp))
+                            Text(JiroStrings.pick(lang, if (isRefPlaying) "⏹ Stop Ref" else "▶ Ref နားထောင်", if (isRefPlaying) "⏹ Stop Ref" else "▶ Play Ref"))
+                        }
+                    }
+                }
+                if (!previewState.message.isNullOrBlank()) {
+                    Text(
+                        text = previewState.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 }
             }
 
