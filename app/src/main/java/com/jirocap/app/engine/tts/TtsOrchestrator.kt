@@ -49,6 +49,12 @@ object TtsOrchestrator {
         val g = genderHint.lowercase()
         val isMale = g == "male" ||
             lower.contains("thiha") ||
+            lower.contains("andrew") ||
+            lower.contains("brian") ||
+            lower.contains("william") ||
+            lower.contains("remy") ||
+            lower.contains("giuseppe") ||
+            lower.contains("hyunsu") ||
             lower.contains("banyar") ||
             lower.contains("htet") ||
             lower.contains("puck") ||
@@ -81,8 +87,19 @@ object TtsOrchestrator {
             )
         }
         return buildList {
-            add(VoiceProfileEntity("edge_nilar", TtsEngineType.EDGE_TTS.id, "Nilar (Female MM)", "female", "my-MM-NilarNeural", isDownloaded = true))
-            add(VoiceProfileEntity("edge_thiha", TtsEngineType.EDGE_TTS.id, "Thiha (Male MM)", "male", "my-MM-ThihaNeural", isDownloaded = true))
+            // All 12 Edge TTS Free Neural Voices (2 Native Burmese + 10 Multilingual Neural)
+            add(VoiceProfileEntity("edge_nilar", TtsEngineType.EDGE_TTS.id, "နီလာ · Nilar (MM Female)", "female", "my-MM-NilarNeural", isDownloaded = true))
+            add(VoiceProfileEntity("edge_thiha", TtsEngineType.EDGE_TTS.id, "သီဟ · Thiha (MM Male)", "male", "my-MM-ThihaNeural", isDownloaded = true))
+            add(VoiceProfileEntity("edge_andrew", TtsEngineType.EDGE_TTS.id, "Andrew · Edge Multilingual", "male", "en-US-AndrewMultilingualNeural", isDownloaded = true))
+            add(VoiceProfileEntity("edge_ava", TtsEngineType.EDGE_TTS.id, "Ava · Edge Multilingual", "female", "en-US-AvaMultilingualNeural", isDownloaded = true))
+            add(VoiceProfileEntity("edge_brian", TtsEngineType.EDGE_TTS.id, "Brian · Edge Multilingual", "male", "en-US-BrianMultilingualNeural", isDownloaded = true))
+            add(VoiceProfileEntity("edge_emma", TtsEngineType.EDGE_TTS.id, "Emma · Edge Multilingual", "female", "en-US-EmmaMultilingualNeural", isDownloaded = true))
+            add(VoiceProfileEntity("edge_william", TtsEngineType.EDGE_TTS.id, "William · Edge Multilingual", "male", "en-AU-WilliamMultilingualNeural", isDownloaded = true))
+            add(VoiceProfileEntity("edge_vivienne", TtsEngineType.EDGE_TTS.id, "Vivienne · Edge Multilingual", "female", "fr-FR-VivienneMultilingualNeural", isDownloaded = true))
+            add(VoiceProfileEntity("edge_remy", TtsEngineType.EDGE_TTS.id, "Remy · Edge Multilingual", "male", "fr-FR-RemyMultilingualNeural", isDownloaded = true))
+            add(VoiceProfileEntity("edge_giuseppe", TtsEngineType.EDGE_TTS.id, "Giuseppe · Edge Multilingual", "male", "it-IT-GiuseppeMultilingualNeural", isDownloaded = true))
+            add(VoiceProfileEntity("edge_hyunsu", TtsEngineType.EDGE_TTS.id, "Hyunsu · Edge Multilingual", "male", "ko-KR-HyunsuMultilingualNeural", isDownloaded = true))
+            add(VoiceProfileEntity("edge_thalita", TtsEngineType.EDGE_TTS.id, "Thalita · Edge Multilingual", "female", "pt-BR-ThalitaMultilingualNeural", isDownloaded = true))
             addAll(naraEntries)
             add(VoiceProfileEntity("gemini_kore", TtsEngineType.GEMINI_TTS.id, "Gemini Kore (Female)", "female", "Kore", isDownloaded = true))
             add(VoiceProfileEntity("gemini_puck", TtsEngineType.GEMINI_TTS.id, "Gemini Puck (Male)", "male", "Puck", isDownloaded = true))
@@ -273,7 +290,7 @@ object TtsOrchestrator {
                         AudioPcmDsp.writeWavMono(trimmed, pcm.sampleRate, wavFile)
                     }
                     TtsEngineType.GEMINI_TTS -> {
-                        val geminiVoice = if (voice.startsWith("my-MM-") || voice.isBlank()) {
+                        val geminiVoice = if (voice.contains("Neural", ignoreCase = true) || voice.isBlank()) {
                             fallbackGeminiVoiceFor(voice, seg.speakerGender)
                         } else {
                             voice

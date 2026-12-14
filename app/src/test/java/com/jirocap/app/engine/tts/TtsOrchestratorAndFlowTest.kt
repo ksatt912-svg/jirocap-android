@@ -40,11 +40,31 @@ class TtsOrchestratorAndFlowTest {
     }
 
     @Test
-    fun defaultVoiceCatalogUsesValidNaraVoiceCatalogKeysWithoutLegacyNaraMini() {
+    fun defaultVoiceCatalogUsesValidNaraVoiceCatalogKeysAndAllTwelveEdgeVoices() {
         val catalog = TtsOrchestrator.defaultVoiceCatalog()
         val naraCodes = catalog.filter { it.engineId == TtsEngineType.NARA_OFFLINE.id }.map { it.voiceCode }.toSet()
         assertEquals(setOf("shoon", "thazin", "ko-banyar", "htet-myat"), naraCodes)
         assertTrue(catalog.none { it.voiceCode == "nara_mini" })
+
+        val edgeCodes = catalog.filter { it.engineId == TtsEngineType.EDGE_TTS.id }.map { it.voiceCode }.toSet()
+        assertEquals(12, edgeCodes.size)
+        assertEquals(
+            setOf(
+                "my-MM-NilarNeural",
+                "my-MM-ThihaNeural",
+                "en-US-AndrewMultilingualNeural",
+                "en-US-AvaMultilingualNeural",
+                "en-US-BrianMultilingualNeural",
+                "en-US-EmmaMultilingualNeural",
+                "en-AU-WilliamMultilingualNeural",
+                "fr-FR-VivienneMultilingualNeural",
+                "fr-FR-RemyMultilingualNeural",
+                "it-IT-GiuseppeMultilingualNeural",
+                "ko-KR-HyunsuMultilingualNeural",
+                "pt-BR-ThalitaMultilingualNeural"
+            ),
+            edgeCodes
+        )
     }
 
     @Test
@@ -52,6 +72,9 @@ class TtsOrchestratorAndFlowTest {
         assertTrue(TtsOrchestrator.isEdgeBlocked403(IllegalStateException("WebSocket HTTP 403 Forbidden")))
         assertTrue(TtsOrchestrator.isEdgeBlocked403(RuntimeException("EdgeTTS returned 403")))
         assertEquals("Puck", TtsOrchestrator.fallbackGeminiVoiceFor("my-MM-ThihaNeural", "male"))
+        assertEquals("Puck", TtsOrchestrator.fallbackGeminiVoiceFor("it-IT-GiuseppeMultilingualNeural"))
+        assertEquals("Puck", TtsOrchestrator.fallbackGeminiVoiceFor("ko-KR-HyunsuMultilingualNeural"))
+        assertEquals("Kore", TtsOrchestrator.fallbackGeminiVoiceFor("fr-FR-VivienneMultilingualNeural"))
         assertEquals("Kore", TtsOrchestrator.fallbackGeminiVoiceFor("my-MM-NilarNeural", "female"))
     }
 

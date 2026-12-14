@@ -34,6 +34,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -61,16 +62,17 @@ import com.jirocap.app.data.local.DelogoBox
 import com.jirocap.app.data.local.FrameStyleMode
 import com.jirocap.app.data.local.RenderConfigEntity
 import com.jirocap.app.data.local.ScaleFitMode
+import kotlinx.coroutines.delay
 import java.io.File
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Interactive WYSIWYG Preview Stage:
- * - Plays source video inside exact target aspect ratio (Original, 16:9, 9:16, 1:1, 4:5)
- * - Stable-keyed 1-finger pan + 2-finger pinch zoom (never cancels mid-drag on Room updates)
- * - Up to 4 draggable + corner-resizable Delogo boxes
- * - Draggable Title + Episode banner and Subtitle Y bar
- * - Live Frame/Border indicator & Video-only Mirror preview
+ * Interactive WYSIWYG Preview Stage (120fps local-draft gesture architecture):
+ * - All drag/resize/pan/zoom gestures update local Compose state ONLY during active touch
+ *   (zero per-frame Room SQLite writes or recomposition jitter) and commit cleanly on release.
+ * - Parent verticalScroll is automatically paused while dragging any box, title, or subtitle.
+ * - 44dp corner touch targets on Delogo box resize & delete handles for effortless thumb control.
  */
 @Composable
 fun InteractivePreviewStage(
@@ -86,6 +88,7 @@ fun InteractivePreviewStage(
     onUpdatePanZoom: (zoom: Float, panX: Float, panY: Float) -> Unit,
     onUpdateTitlePos: (x: Float, y: Float) -> Unit,
     onUpdateSubtitleY: (y: Float) -> Unit,
+    onDragActiveChanged: (Boolean) -> Unit = {},
     sampleSubtitle: String,
     modifier: Modifier = Modifier
 ) {
@@ -121,8 +124,8 @@ fun InteractivePreviewStage(
         AspectRatioMode.ORIGINAL -> (srcWidth.coerceAtLeast(1).toFloat() / srcHeight.coerceAtLeast(1).toFloat()).coerceAtLeast(0.1f)
         else -> ratioMode.ratioWidth.toFloat() / ratioMode.ratioHeight.toFloat()
     }
-    val boxes = remember(renderConfig.delogoBoxesJson) { renderConfig.toDelogoBoxes() }
-    val titleCfg = remember(renderConfig.titleConfigJson) { renderConfig.toTitleConfig() }
+    val persistedBoxes = remember(renderConfig.delogoBoxesJson) { renderConfig.toDelogoBoxes() }
+    val persistedTitle = remember(renderConfig.titleConfigJson) { renderConfig.toTitleConfig() }
     val frameStyle = FrameStyleMode.fromId(renderConfig.frameStyleId)
     val frameColor = if (frameStyle == FrameStyleMode.SOLID_BORDER || frameStyle == FrameStyleMode.ROUNDED_BORDER) {
         Color(renderConfig.frameBorderColorHex.toInt())
@@ -130,15 +133,56 @@ fun InteractivePreviewStage(
         Color(frameStyle.accentHex.toInt())
     }
 
-    // Keep latest state & callbacks without restarting pointerInput mid-drag
-    val latestRenderConfig by rememberUpdatedState(renderConfig)
-    val latestBoxes by rememberUpdatedState(boxes)
-    val latestTitleCfg by rememberUpdatedState(titleCfg)
+    // Local 120fps draft states — never fight Room emissions mid-drag!
+    var isBoxGestureActive by remember { mutableStateOf(false) }
+    var draftBoxes by remember { mutableStateOf(persistedBoxes) }
+    LaunchedEffect(persistedBoxes, isBoxGestureActive) {
+        if (!isBoxGestureActive) draftBoxes = persistedBoxes
+    }
+
+    var isPanZoomDirty by remember { mutableStateOf(false) }
+    var draftZoom by remember { mutableFloatStateOf(renderConfig.zoom) }
+    var draftPanX by remember { mutableFloatStateOf(renderConfig.panX) }
+    var draftPanY by remember { mutableFloatStateOf(renderConfig.panY) }
+    LaunchedEffect(renderConfig.zoom, renderConfig.panX, renderConfig.panY) {
+        if (!isPanZoomDirty) {
+            draftZoom = renderConfig.zoom
+            draftPanX = renderConfig.panX
+            draftPanY = renderConfig.panY
+        }
+    }
+    // Debounced commit for pinch/pan transforms so Room is written once gesture pauses
+    LaunchedEffect(draftZoom, draftPanX, draftPanY, isPanZoomDirty) {
+        if (isPanZoomDirty) {
+            delay(160L)
+            onUpdatePanZoom(draftZoom, draftPanX, draftPanY)
+            isPanZoomDirty = false
+        }
+    }
+
+    var isTitleDragging by remember { mutableStateOf(false) }
+    var draftTitleX by remember { mutableFloatStateOf(persistedTitle.posX) }
+    var draftTitleY by remember { mutableFloatStateOf(persistedTitle.posY) }
+    LaunchedEffect(persistedTitle.posX, persistedTitle.posY, isTitleDragging) {
+        if (!isTitleDragging) {
+            draftTitleX = persistedTitle.posX
+            draftTitleY = persistedTitle.posY
+        }
+    }
+
+    var isSubDragging by remember { mutableStateOf(false) }
+    var draftSubY by remember { mutableFloatStateOf(renderConfig.subtitlePosY) }
+    LaunchedEffect(renderConfig.subtitlePosY, isSubDragging) {
+        if (!isSubDragging) {
+            draftSubY = renderConfig.subtitlePosY
+        }
+    }
+
     val latestOnSelectBox by rememberUpdatedState(onSelectBox)
     val latestOnUpdateBoxes by rememberUpdatedState(onUpdateBoxes)
-    val latestOnUpdatePanZoom by rememberUpdatedState(onUpdatePanZoom)
     val latestOnUpdateTitlePos by rememberUpdatedState(onUpdateTitlePos)
     val latestOnUpdateSubtitleY by rememberUpdatedState(onUpdateSubtitleY)
+    val latestOnDragActiveChanged by rememberUpdatedState(onDragActiveChanged)
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -172,18 +216,19 @@ fun InteractivePreviewStage(
                     .fillMaxSize()
                     .pointerInput(Unit) {
                         detectTransformGestures { _, pan, zoomChange, _ ->
-                            val cur = latestRenderConfig
-                            val newZoom = (cur.zoom * zoomChange).coerceIn(0.6f, 3.5f)
-                            val newPanX = (cur.panX + pan.x / latestStageW).coerceIn(-0.45f, 0.45f)
-                            val newPanY = (cur.panY + pan.y / latestStageH).coerceIn(-0.45f, 0.45f)
-                            latestOnUpdatePanZoom(newZoom, newPanX, newPanY)
+                            if (abs(zoomChange - 1f) > 0.001f || abs(pan.x) > 0.2f || abs(pan.y) > 0.2f) {
+                                isPanZoomDirty = true
+                                draftZoom = (draftZoom * zoomChange).coerceIn(0.6f, 3.5f)
+                                draftPanX = (draftPanX + pan.x / latestStageW).coerceIn(-0.45f, 0.45f)
+                                draftPanY = (draftPanY + pan.y / latestStageH).coerceIn(-0.45f, 0.45f)
+                            }
                         }
                     }
                     .graphicsLayer {
-                        scaleX = renderConfig.zoom * if (renderConfig.mirrorVideoOnly) -1f else 1f
-                        scaleY = renderConfig.zoom
-                        translationX = renderConfig.panX * stageW
-                        translationY = renderConfig.panY * stageH
+                        scaleX = draftZoom * if (renderConfig.mirrorVideoOnly) -1f else 1f
+                        scaleY = draftZoom
+                        translationX = draftPanX * stageW
+                        translationY = draftPanY * stageH
                     }
             ) {
                 AndroidView(
@@ -208,13 +253,13 @@ fun InteractivePreviewStage(
                 )
             }
 
-            // Draggable & Resizable Delogo Boxes (up to 4)
-            boxes.forEach { box ->
+            // Draggable & Resizable Delogo Boxes (up to 4) — pure 120fps local state during drag!
+            draftBoxes.forEach { box ->
                 val isSelected = box.id == selectedBoxId
                 val xPx = (box.x * stageW).roundToInt()
                 val yPx = (box.y * stageH).roundToInt()
-                val wDp = with(density) { (box.w * stageW).toDp() }
-                val hDp = with(density) { (box.h * stageH).toDp() }
+                val wDp = with(density) { (box.w * stageW).toDp() }.coerceAtLeast(76.dp)
+                val hDp = with(density) { (box.h * stageH).toDp() }.coerceAtLeast(52.dp)
 
                 Box(
                     modifier = Modifier
@@ -225,8 +270,8 @@ fun InteractivePreviewStage(
                             shape = RoundedCornerShape(6.dp)
                         )
                         .border(
-                            width = if (isSelected) 2.dp else 1.dp,
-                            color = if (isSelected) Color(0xFF38BDF8) else Color(0xCCF59E0B),
+                            width = if (isSelected) 2.5.dp else 1.5.dp,
+                            color = if (isSelected) Color(0xFF38BDF8) else Color(0xEEF59E0B),
                             shape = RoundedCornerShape(6.dp)
                         )
                         .pointerInput(box.id) {
@@ -234,21 +279,32 @@ fun InteractivePreviewStage(
                             var curY = 0f
                             detectDragGestures(
                                 onDragStart = {
+                                    isBoxGestureActive = true
+                                    latestOnDragActiveChanged(true)
                                     latestOnSelectBox(box.id)
-                                    val found = latestBoxes.firstOrNull { it.id == box.id }
+                                    val found = draftBoxes.firstOrNull { it.id == box.id }
                                     curX = found?.x ?: box.x
                                     curY = found?.y ?: box.y
+                                },
+                                onDragEnd = {
+                                    isBoxGestureActive = false
+                                    latestOnDragActiveChanged(false)
+                                    latestOnUpdateBoxes(draftBoxes)
+                                },
+                                onDragCancel = {
+                                    isBoxGestureActive = false
+                                    latestOnDragActiveChanged(false)
+                                    latestOnUpdateBoxes(draftBoxes)
                                 }
                             ) { change, drag ->
                                 change.consume()
                                 curX += drag.x / latestStageW
                                 curY += drag.y / latestStageH
-                                val updated = latestBoxes.map { item ->
+                                draftBoxes = draftBoxes.map { item ->
                                     if (item.id == box.id) {
                                         item.copy(x = curX, y = curY).clamped()
                                     } else item
                                 }
-                                latestOnUpdateBoxes(updated)
                             }
                         }
                 ) {
@@ -259,99 +315,139 @@ fun InteractivePreviewStage(
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
                             .align(Alignment.TopStart)
-                            .background(Color(0xAA0A1020), RoundedCornerShape(4.dp))
+                            .background(Color(0xBB0A1020), RoundedCornerShape(4.dp))
                             .padding(horizontal = 4.dp, vertical = 1.dp)
                     )
-                    // Delete handle (top-right)
+                    // Delete handle inside box bounds (top-right)
                     IconButton(
-                        onClick = { latestOnUpdateBoxes(latestBoxes.filterNot { it.id == box.id }) },
+                        onClick = {
+                            val next = draftBoxes.filterNot { it.id == box.id }
+                            draftBoxes = next
+                            latestOnUpdateBoxes(next)
+                        },
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .size(22.dp)
-                            .background(Color(0xCCEF4444), CircleShape)
+                            .size(34.dp)
                     ) {
-                        Icon(Icons.Default.Close, contentDescription = "Remove Delogo Box", tint = Color.White, modifier = Modifier.size(13.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .background(Color(0xEEEF4444), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Remove Delogo Box", tint = Color.White, modifier = Modifier.size(13.dp))
+                        }
                     }
-                    // Resize corner handle (bottom-right)
+                    // Resize corner handle inside box bounds (bottom-right, 44dp touch zone)
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .size(22.dp)
-                            .background(Color(0xEEF59E0B), CircleShape)
+                            .size(44.dp)
                             .pointerInput("resize_${box.id}") {
                                 var curW = 0f
                                 var curH = 0f
                                 detectDragGestures(
                                     onDragStart = {
+                                        isBoxGestureActive = true
+                                        latestOnDragActiveChanged(true)
                                         latestOnSelectBox(box.id)
-                                        val found = latestBoxes.firstOrNull { it.id == box.id }
+                                        val found = draftBoxes.firstOrNull { it.id == box.id }
                                         curW = found?.w ?: box.w
                                         curH = found?.h ?: box.h
+                                    },
+                                    onDragEnd = {
+                                        isBoxGestureActive = false
+                                        latestOnDragActiveChanged(false)
+                                        latestOnUpdateBoxes(draftBoxes)
+                                    },
+                                    onDragCancel = {
+                                        isBoxGestureActive = false
+                                        latestOnDragActiveChanged(false)
+                                        latestOnUpdateBoxes(draftBoxes)
                                     }
                                 ) { change, drag ->
                                     change.consume()
                                     curW += drag.x / latestStageW
                                     curH += drag.y / latestStageH
-                                    val updated = latestBoxes.map { item ->
+                                    draftBoxes = draftBoxes.map { item ->
                                         if (item.id == box.id) {
-                                            item.copy(w = curW, h = curH).clamped()
+                                            item.copy(
+                                                w = curW.coerceIn(0.06f, (1f - item.x).coerceAtLeast(0.06f)),
+                                                h = curH.coerceIn(0.05f, (1f - item.y).coerceAtLeast(0.05f))
+                                            ).clamped()
                                         } else item
                                     }
-                                    latestOnUpdateBoxes(updated)
                                 }
                             },
-                        contentAlignment = Alignment.Center
+                        contentAlignment = Alignment.BottomEnd
                     ) {
-                        Icon(Icons.Default.OpenWith, contentDescription = "Resize Delogo Box", tint = Color.Black, modifier = Modifier.size(13.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(26.dp)
+                                .background(Color(0xFFF59E0B), CircleShape)
+                                .border(1.5.dp, Color(0xFF0A1020), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Default.OpenWith, contentDescription = "Resize Delogo Box", tint = Color.Black, modifier = Modifier.size(15.dp))
+                        }
                     }
                 }
             }
 
-            // Draggable Title Banner Preview (NOT mirrored)
-            if (titleCfg.enabled && (titleCfg.text.isNotBlank() || titleCfg.showEpisodeTag)) {
+            // Draggable Title Banner Preview (NOT mirrored, 120fps local state)
+            if (persistedTitle.enabled && (persistedTitle.text.isNotBlank() || persistedTitle.showEpisodeTag)) {
                 val combined = buildString {
-                    if (titleCfg.showEpisodeTag) append(titleCfg.formatEpisodeTag())
-                    if (titleCfg.showEpisodeTag && titleCfg.text.isNotBlank()) append(" · ")
-                    append(titleCfg.text)
+                    if (persistedTitle.showEpisodeTag) append(persistedTitle.formatEpisodeTag())
+                    if (persistedTitle.showEpisodeTag && persistedTitle.text.isNotBlank()) append(" · ")
+                    append(persistedTitle.text)
                 }
-                val titleOffsetY = ((titleCfg.posY - 0.5f) * stageH).roundToInt()
-                val titleOffsetX = ((titleCfg.posX - 0.5f) * stageW).roundToInt()
                 Surface(
-                    color = Color(titleCfg.bgColorHex.toInt()).copy(alpha = titleCfg.bgOpacity),
+                    color = Color(persistedTitle.bgColorHex.toInt()).copy(alpha = persistedTitle.bgOpacity),
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .offset { IntOffset(titleOffsetX, titleOffsetY) }
+                        .offset {
+                            IntOffset(
+                                ((draftTitleX - 0.5f) * stageW).roundToInt(),
+                                ((draftTitleY - 0.5f) * stageH).roundToInt()
+                            )
+                        }
                         .border(1.dp, Color(0x9938BDF8), RoundedCornerShape(10.dp))
                         .pointerInput("title_drag") {
-                            var tx = 0.5f
-                            var ty = 0.09f
                             detectDragGestures(
                                 onDragStart = {
-                                    tx = latestTitleCfg.posX
-                                    ty = latestTitleCfg.posY
+                                    isTitleDragging = true
+                                    latestOnDragActiveChanged(true)
+                                },
+                                onDragEnd = {
+                                    isTitleDragging = false
+                                    latestOnDragActiveChanged(false)
+                                    latestOnUpdateTitlePos(draftTitleX, draftTitleY)
+                                },
+                                onDragCancel = {
+                                    isTitleDragging = false
+                                    latestOnDragActiveChanged(false)
+                                    latestOnUpdateTitlePos(draftTitleX, draftTitleY)
                                 }
                             ) { change, drag ->
                                 change.consume()
-                                tx = (tx + drag.x / latestStageW).coerceIn(0.10f, 0.90f)
-                                ty = (ty + drag.y / latestStageH).coerceIn(0.06f, 0.90f)
-                                latestOnUpdateTitlePos(tx, ty)
+                                draftTitleX = (draftTitleX + drag.x / latestStageW).coerceIn(0.10f, 0.90f)
+                                draftTitleY = (draftTitleY + drag.y / latestStageH).coerceIn(0.06f, 0.90f)
                             }
                         }
                 ) {
                     Text(
                         text = combined,
-                        color = Color(titleCfg.textColorHex.toInt()),
-                        fontSize = (titleCfg.fontSizeSp * 0.55f).coerceIn(11f, 20f).sp,
+                        color = Color(persistedTitle.textColorHex.toInt()),
+                        fontSize = (persistedTitle.fontSizeSp * 0.55f).coerceIn(11f, 20f).sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                     )
                 }
             }
 
-            // Draggable Subtitle Y Preview (NOT mirrored)
+            // Draggable Subtitle Y Preview (NOT mirrored, 120fps local state)
             if (renderConfig.subtitleEnabled) {
-                val subOffsetY = ((renderConfig.subtitlePosY - 0.5f) * stageH).roundToInt()
                 Surface(
                     color = if (renderConfig.subtitleBoxEnabled) {
                         Color(renderConfig.subtitleBoxColorHex.toInt()).copy(alpha = renderConfig.subtitleBoxOpacity)
@@ -359,16 +455,27 @@ fun InteractivePreviewStage(
                     shape = RoundedCornerShape(8.dp),
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .offset { IntOffset(0, subOffsetY) }
+                        .offset { IntOffset(0, ((draftSubY - 0.5f) * stageH).roundToInt()) }
                         .padding(horizontal = 14.dp)
                         .pointerInput("subtitle_drag") {
-                            var sy = 0.86f
                             detectDragGestures(
-                                onDragStart = { sy = latestRenderConfig.subtitlePosY }
+                                onDragStart = {
+                                    isSubDragging = true
+                                    latestOnDragActiveChanged(true)
+                                },
+                                onDragEnd = {
+                                    isSubDragging = false
+                                    latestOnDragActiveChanged(false)
+                                    latestOnUpdateSubtitleY(draftSubY)
+                                },
+                                onDragCancel = {
+                                    isSubDragging = false
+                                    latestOnDragActiveChanged(false)
+                                    latestOnUpdateSubtitleY(draftSubY)
+                                }
                             ) { change, drag ->
                                 change.consume()
-                                sy = (sy + drag.y / latestStageH).coerceIn(0.12f, 0.92f)
-                                latestOnUpdateSubtitleY(sy)
+                                draftSubY = (draftSubY + drag.y / latestStageH).coerceIn(0.12f, 0.92f)
                             }
                         }
                 ) {
@@ -409,7 +516,7 @@ fun InteractivePreviewStage(
                 )
             }
             Text(
-                text = "${ratioMode.label} · Zoom ${String.format("%.2f", renderConfig.zoom)}x · Delogo ${boxes.size}/4",
+                text = "${ratioMode.label} · Zoom ${String.format("%.2f", draftZoom)}x · Delogo ${draftBoxes.size}/4",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

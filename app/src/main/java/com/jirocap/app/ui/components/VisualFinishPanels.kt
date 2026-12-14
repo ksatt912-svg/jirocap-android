@@ -188,6 +188,26 @@ private fun DelogoPanel(
                 }
             }
 
+            Text("${JiroStrings.pick(lang, "အကျယ် (Width)", "Width")}: ${(activeBox.w * 100).roundToInt()}% · ${JiroStrings.pick(lang, "အမြင့် (Height)", "Height")}: ${(activeBox.h * 100).roundToInt()}%")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Slider(
+                    value = activeBox.w,
+                    onValueChange = { v ->
+                        onUpdateBoxes(boxes.map { if (it.id == activeBox.id) it.copy(w = v).clamped() else it })
+                    },
+                    valueRange = 0.05f..1.0f,
+                    modifier = Modifier.weight(1f)
+                )
+                Slider(
+                    value = activeBox.h,
+                    onValueChange = { v ->
+                        onUpdateBoxes(boxes.map { if (it.id == activeBox.id) it.copy(h = v).clamped() else it })
+                    },
+                    valueRange = 0.04f..0.80f,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
             Text("${JiroStrings.pick(lang, "အား (Strength)", "Strength")}: ${(activeBox.strength * 100).roundToInt()}%")
             Slider(
                 value = activeBox.strength,

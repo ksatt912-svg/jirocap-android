@@ -64,13 +64,22 @@ object EdgeTtsClient {
     ): EdgeSynthesisResult = withContext(Dispatchers.IO) {
         try {
             synthesizeBytesOnce(text, voiceName, ratePercent, pitchHz, enableWordBoundary)
-        } catch (err: ClockSkewRetryException) {
+        } catch (_: ClockSkewRetryException) {
             DiagnosticsLogger.log("EdgeTTS", "Adjusted clock skew from server Date header, retrying once")
             synthesizeBytesOnce(text, voiceName, ratePercent, pitchHz, enableWordBoundary)
+        } catch (empty: EmptyAudioException) {
+            if (!voiceName.startsWith("my-MM-", ignoreCase = true)) {
+                val fb = EdgeTtsDrm.fallbackBurmeseVoice(voiceName)
+                DiagnosticsLogger.warn("EdgeTTS", "Multilingual voice $voiceName returned empty audio -> falling back to $fb")
+                synthesizeBytesOnce(text, fb, ratePercent, pitchHz, enableWordBoundary)
+            } else {
+                throw empty
+            }
         }
     }
 
     private class ClockSkewRetryException(msg: String) : RuntimeException(msg)
+    private class EmptyAudioException(msg: String) : RuntimeException(msg)
 
     private suspend fun synthesizeBytesOnce(
         text: String,
@@ -112,11 +121,11 @@ object EdgeTtsClient {
                 val rateStr = "${if (ratePercent >= 0) "+" else ""}${ratePercent.coerceIn(-40, 60)}%"
                 val pitchStr = "${if (pitchHz >= 0) "+" else ""}${pitchHz.coerceIn(-25, 25)}Hz"
                 val escaped = escapeXml(text)
-                val ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='my-MM'>" +
-                    "<voice name='$formattedVoice'><prosody pitch='$pitchStr' rate='$rateStr'>$escaped</prosody></voice></speak>"
+                val ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>" +
+                    "<voice name='${escapeXml(formattedVoice)}'><prosody pitch='$pitchStr' rate='$rateStr' volume='+0%'>$escaped</prosody></voice></speak>"
                 val ssmlMsg = "X-RequestId:$reqId\r\n" +
                     "Content-Type:application/ssml+xml\r\n" +
-                    "X-Timestamp:$ts\r\n" +
+                    "X-Timestamp:${ts}Z\r\n" +
                     "Path:ssml\r\n\r\n$ssml"
                 webSocket.send(ssmlMsg)
             }
@@ -131,7 +140,7 @@ object EdgeTtsClient {
                     val bytes = audioOut.toByteArray()
                     if (!deferred.isCompleted) {
                         if (bytes.isEmpty()) {
-                            deferred.completeExceptionally(IllegalStateException("EdgeTTS returned empty audio"))
+                            deferred.completeExceptionally(EmptyAudioException("EdgeTTS returned empty audio"))
                         } else {
                             deferred.complete(EdgeSynthesisResult(bytes, boundaries.toList()))
                         }
@@ -146,7 +155,10 @@ object EdgeTtsClient {
                 val headerLen = ((arr[0].toInt() and 0xFF) shl 8) or (arr[1].toInt() and 0xFF)
                 val dataOffset = 2 + headerLen
                 if (dataOffset < arr.size) {
-                    audioOut.write(arr, dataOffset, arr.size - dataOffset)
+                    val headerStr = String(arr, 2, headerLen, Charsets.UTF_8)
+                    if (headerStr.contains("Path:audio")) {
+                        audioOut.write(arr, dataOffset, arr.size - dataOffset)
+                    }
                 }
             }
 

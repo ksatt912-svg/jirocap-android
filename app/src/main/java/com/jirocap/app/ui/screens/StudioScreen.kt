@@ -91,6 +91,7 @@ fun StudioScreen(
     val cfg = renderCfg ?: RenderConfigEntity(activeProject.id)
     var currentStep by remember(activeProject.id) { mutableIntStateOf(activeProject.currentStep.coerceIn(0, 4)) }
     var selectedBoxId by remember(activeProject.id) { mutableStateOf<String?>(null) }
+    var isPreviewDragging by remember { mutableStateOf(false) }
     var fontPickerForTitle by remember { mutableStateOf(false) }
 
     val srtPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -117,7 +118,7 @@ fun StudioScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .verticalScroll(rememberScrollState())
+            .verticalScroll(rememberScrollState(), enabled = !isPreviewDragging)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
@@ -188,6 +189,7 @@ fun StudioScreen(
                 onUpdateSubtitleY = { y ->
                     viewModel.updateActiveRenderConfig { it.copy(subtitlePosY = y) }
                 },
+                onDragActiveChanged = { dragging -> isPreviewDragging = dragging },
                 sampleSubtitle = segments.firstOrNull { it.burmeseText.isNotBlank() }?.burmeseText.orEmpty()
             )
         }
