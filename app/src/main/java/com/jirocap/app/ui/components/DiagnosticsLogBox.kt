@@ -3,7 +3,6 @@ package com.jirocap.app.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -148,7 +147,6 @@ fun DiagnosticsLogBox(
                         .border(1.dp, Color(0xFF334155), RoundedCornerShape(8.dp))
                         .padding(10.dp)
                         .verticalScroll(vScroll)
-                        .horizontalScroll(rememberScrollState())
                 ) {
                     if (visibleLogs.isEmpty()) {
                         Text(

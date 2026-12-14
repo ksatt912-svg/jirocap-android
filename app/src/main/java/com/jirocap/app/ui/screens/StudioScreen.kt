@@ -17,6 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
@@ -81,6 +82,7 @@ fun StudioScreen(
     val settings by viewModel.settings.collectAsState()
     val previewState by viewModel.voicePreviewState.collectAsState()
     val progress by viewModel.orchestrator.progress.collectAsState()
+    val isPipelinePaused by viewModel.isPipelinePaused.collectAsState()
     val logs by DiagnosticsLogger.logs.collectAsState()
     val seekMs by viewModel.previewSeekMs.collectAsState()
 
@@ -202,7 +204,11 @@ fun StudioScreen(
                         }
                     } else {
                         Text(
-                            text = "${progress.message} (${progress.percent}%)",
+                            text = if (isPipelinePaused) {
+                                JiroStrings.pick(lang, "ခဏရပ်ထားသည်: ${progress.message} (${progress.percent}%)", "Paused: ${progress.message} (${progress.percent}%)")
+                            } else {
+                                "${progress.message} (${progress.percent}%)"
+                            },
                             color = MaterialTheme.colorScheme.onSurface,
                             style = MaterialTheme.typography.bodySmall
                         )
@@ -210,6 +216,39 @@ fun StudioScreen(
                             progress = { (progress.percent / 100f).coerceIn(0f, 1f) },
                             modifier = Modifier.fillMaxWidth()
                         )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { viewModel.togglePausePipeline() },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = if (isPipelinePaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.size(4.dp))
+                                Text(JiroStrings.pick(lang, if (isPipelinePaused) "ပြန်ဆက်မည်" else "ခဏရပ်မည်", if (isPipelinePaused) "Resume" else "Pause"))
+                            }
+                            OutlinedButton(
+                                onClick = { viewModel.cancelPipeline() },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Stop,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.size(4.dp))
+                                Text(
+                                    JiroStrings.pick(lang, "ရပ်/Cancel", "Stop / Cancel"),
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
                     }
                 }
             }

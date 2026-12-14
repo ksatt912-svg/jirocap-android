@@ -215,7 +215,8 @@ object VoxCpmClient {
         baseUrl: String,
         referenceAudioFile: File,
         uploadKey: String,
-        forceReupload: Boolean = false
+        forceReupload: Boolean = false,
+        useHttp11: Boolean = false
     ): String {
         if (!forceReupload) {
             fastRefCache[uploadKey]?.let { return it }
@@ -236,7 +237,8 @@ object VoxCpmClient {
                 .url("$baseUrl/api/upload_ref")
                 .post(body)
                 .build()
-            HttpClientProvider.longRunning.newCall(req).execute().use { resp ->
+            val client = if (useHttp11) HttpClientProvider.voxCpmFastHttp11 else HttpClientProvider.voxCpmFast
+            client.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) error("Fast ref upload HTTP ${resp.code}: ${raw.take(140)}")
                 val refId = JsonParser.parseString(raw).asJsonObject.get("ref_id").asString
@@ -257,12 +259,19 @@ object VoxCpmClient {
         outFile: File
     ): File {
         var lastError = "VoxCPM2 fast synthesis failed"
-        val retryDelaysMs = longArrayOf(2_000L, 5_000L, 10_000L)
+        val retryDelaysMs = longArrayOf(1_500L, 4_000L)
         var forceUpload = false
+        var useHttp11 = false
 
-        for (attempt in 0 until 4) {
+        for (attempt in 0 until 3) {
             try {
-                val refId = ensureFastRefUploaded(baseUrl, referenceAudioFile, uploadKey, forceReupload = forceUpload)
+                val refId = ensureFastRefUploaded(
+                    baseUrl = baseUrl,
+                    referenceAudioFile = referenceAudioFile,
+                    uploadKey = uploadKey,
+                    forceReupload = forceUpload,
+                    useHttp11 = useHttp11
+                )
                 forceUpload = false
                 val payload = buildFastTtsPayload(
                     text = text,
@@ -275,7 +284,8 @@ object VoxCpmClient {
                     .url("$baseUrl/api/tts_fast")
                     .post(gson.toJson(payload).toRequestBody("application/json".toMediaType()))
                     .build()
-                HttpClientProvider.longRunning.newCall(req).execute().use { resp ->
+                val client = if (useHttp11) HttpClientProvider.voxCpmFastHttp11 else HttpClientProvider.voxCpmFast
+                client.newCall(req).execute().use { resp ->
                     if (resp.code == 409) {
                         fastRefCache.remove(uploadKey)
                         forceUpload = true
@@ -295,9 +305,12 @@ object VoxCpmClient {
                 throw ce
             } catch (err: Exception) {
                 lastError = err.message ?: err.javaClass.simpleName
-                DiagnosticsLogger.log("VoxCPM", "Fast attempt ${attempt + 1}/4 failed on $baseUrl", err)
-                if (attempt < 3) {
-                    delay(retryDelaysMs.getOrElse(attempt) { 10_000L })
+                // Evict stale VPN/HTTP2 sockets immediately and switch to HTTP/1.1 on retry
+                HttpClientProvider.evictAllPools()
+                useHttp11 = true
+                DiagnosticsLogger.warn("VoxCPM", "Fast attempt ${attempt + 1}/3 failed (retrying HTTP/1.1): $lastError")
+                if (attempt < 2) {
+                    delay(retryDelaysMs.getOrElse(attempt) { 4_000L })
                 }
             }
         }

@@ -14,7 +14,13 @@ import com.jirocap.app.engine.audio.AudioPcmDsp
 import com.jirocap.app.util.DiagnosticsLogger
 import com.jirocap.app.util.TaskPauseController
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Orchestrates JiroCap's 4 TTS engines (EdgeTTS, Nara Offline, Gemini TTS, VoxCPM2 — zero ElevenLabs).
@@ -117,6 +123,7 @@ object TtsOrchestrator {
         settings: AppSettings,
         voiceProfiles: List<VoiceProfileEntity>,
         workflowMode: WorkflowMode = WorkflowMode.RECAP_TRANSLATE,
+        onSegmentReady: suspend (SegmentEntity) -> Unit = {},
         onProgress: (String, Int) -> Unit
     ): List<SegmentEntity> {
         val ttsDir = File(projectDir, "tts").apply { mkdirs() }
@@ -138,7 +145,7 @@ object TtsOrchestrator {
         // Flow Mode (EdgeTTS continuous group synthesis with WordBoundary slicing + silence trim)
         if (flowMode == SynthesisFlowMode.FLOW) {
             return try {
-                synthesizeEdgeFlowGroups(ttsDir, segments, activeSegments, renderConfig, onProgress)
+                synthesizeEdgeFlowGroups(ttsDir, segments, activeSegments, renderConfig, onSegmentReady, onProgress)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Throwable) {
@@ -151,16 +158,17 @@ object TtsOrchestrator {
                         config = renderConfig.copy(ttsEngineId = TtsEngineType.GEMINI_TTS.id),
                         settings = settings,
                         voiceProfiles = voiceProfiles,
+                        onSegmentReady = onSegmentReady,
                         onProgress = onProgress
                     )
                 } else {
                     DiagnosticsLogger.warn("TTS", "Flow mode fallback to Classic: ${err.message}")
-                    synthesizeClassic(context, ttsDir, segments, renderConfig, settings, voiceProfiles, onProgress)
+                    synthesizeClassic(context, ttsDir, segments, renderConfig, settings, voiceProfiles, onSegmentReady, onProgress)
                 }
             }
         }
 
-        return synthesizeClassic(context, ttsDir, segments, renderConfig, settings, voiceProfiles, onProgress)
+        return synthesizeClassic(context, ttsDir, segments, renderConfig, settings, voiceProfiles, onSegmentReady, onProgress)
     }
 
     private suspend fun synthesizeEdgeFlowGroups(
@@ -168,6 +176,7 @@ object TtsOrchestrator {
         allSegments: List<SegmentEntity>,
         activeSegments: List<SegmentEntity>,
         config: RenderConfigEntity,
+        onSegmentReady: suspend (SegmentEntity) -> Unit,
         onProgress: (String, Int) -> Unit
     ): List<SegmentEntity> {
         val updatedById = allSegments.associateBy { it.id }.toMutableMap()
@@ -227,11 +236,13 @@ object TtsOrchestrator {
                 val outWav = expectedFiles[idx]
                 AudioPcmDsp.writeWavMono(trimmed, pcm.sampleRate, outWav)
                 val durMs = (trimmed.size * 1000L) / pcm.sampleRate.coerceAtLeast(1)
-                updatedById[seg.id] = seg.copy(
+                val nextSeg = seg.copy(
                     ttsAudioPath = outWav.absolutePath,
                     ttsDurationMs = durMs,
                     status = SegmentStatus.TTS_READY.name
                 )
+                updatedById[seg.id] = nextSeg
+                onSegmentReady(nextSeg)
             }
             done += group.size
         }
@@ -246,12 +257,30 @@ object TtsOrchestrator {
         config: RenderConfigEntity,
         settings: AppSettings,
         voiceProfiles: List<VoiceProfileEntity>,
+        onSegmentReady: suspend (SegmentEntity) -> Unit,
         onProgress: (String, Int) -> Unit
     ): List<SegmentEntity> {
         var activeEngine = TtsEngineType.fromId(config.ttsEngineId)
+        val activeIndices = allSegments.indices.filter { !allSegments[it].isSkipped && allSegments[it].burmeseText.isNotBlank() }
+        if (activeIndices.isEmpty()) return allSegments
+
+        // Parallel 4x GPU workers for VoxCPM2 Modal fast server with instant disk-cache resume
+        val normalizedVoxUrl = VoxCpmClient.normalizeServerUrl(settings.voxCpmEndpointUrl).orEmpty()
+        if (activeEngine == TtsEngineType.VOXCPM2 && normalizedVoxUrl.contains(".modal.run", ignoreCase = true)) {
+            return synthesizeVoxCpmParallel(
+                ttsDir = ttsDir,
+                allSegments = allSegments,
+                activeIndices = activeIndices,
+                config = config,
+                settings = settings,
+                voiceProfiles = voiceProfiles,
+                onSegmentReady = onSegmentReady,
+                onProgress = onProgress
+            )
+        }
+
         val naraClient = if (activeEngine == TtsEngineType.NARA_OFFLINE) NaraTtsClient(context) else null
         val updated = allSegments.toMutableList()
-        val activeIndices = allSegments.indices.filter { !allSegments[it].isSkipped && allSegments[it].burmeseText.isNotBlank() }
 
         for ((step, idx) in activeIndices.withIndex()) {
             TaskPauseController.awaitIfPaused()
@@ -266,8 +295,25 @@ object TtsOrchestrator {
                 text = seg.burmeseText
             )
             val wavFile = File(ttsDir, "seg_${seg.orderIndex}_$cacheKey.wav")
-            if (seg.ttsAudioPath == wavFile.absolutePath && wavFile.exists() && wavFile.length() > 1000L && seg.ttsDurationMs > 0L) {
-                continue // Smart Cache: exact parameter match
+            if (wavFile.exists() && wavFile.length() > 1000L) {
+                val cachedDur = if (seg.ttsAudioPath == wavFile.absolutePath && seg.ttsDurationMs > 0L) {
+                    seg.ttsDurationMs
+                } else {
+                    AudioPcmDsp.readWavDurationMs(wavFile)
+                }
+                if (cachedDur > 0L) {
+                    val resumed = seg.copy(
+                        ttsAudioPath = wavFile.absolutePath,
+                        ttsDurationMs = cachedDur,
+                        status = SegmentStatus.TTS_READY.name
+                    )
+                    updated[idx] = resumed
+                    if (seg.ttsAudioPath != wavFile.absolutePath || seg.ttsDurationMs != cachedDur) {
+                        onSegmentReady(resumed)
+                    }
+                    onProgress("Resumed cached ${step + 1}/${activeIndices.size}...", ((step + 1) * 100) / activeIndices.size.coerceAtLeast(1))
+                    continue
+                }
             }
 
             onProgress("TTS ${step + 1}/${activeIndices.size} (${activeEngine.label})...", ((step + 1) * 100) / activeIndices.size.coerceAtLeast(1))
@@ -355,13 +401,94 @@ object TtsOrchestrator {
             }
 
             val durMs = AudioPcmDsp.readWavDurationMs(wavFile)
-            updated[idx] = seg.copy(
+            val completedSeg = seg.copy(
                 ttsAudioPath = wavFile.absolutePath,
                 ttsDurationMs = durMs,
                 status = SegmentStatus.TTS_READY.name
             )
+            updated[idx] = completedSeg
+            onSegmentReady(completedSeg)
         }
         onProgress("TTS Ready", 100)
         return updated
+    }
+
+    private suspend fun synthesizeVoxCpmParallel(
+        ttsDir: File,
+        allSegments: List<SegmentEntity>,
+        activeIndices: List<Int>,
+        config: RenderConfigEntity,
+        settings: AppSettings,
+        voiceProfiles: List<VoiceProfileEntity>,
+        onSegmentReady: suspend (SegmentEntity) -> Unit,
+        onProgress: (String, Int) -> Unit
+    ): List<SegmentEntity> = coroutineScope {
+        val total = activeIndices.size
+        val completedCount = AtomicInteger(0)
+        val sem = Semaphore(4)
+        val quality = when {
+            settings.voxCpmTimesteps <= 10 -> VoxCpmQuality.PREVIEW
+            settings.voxCpmTimesteps >= 18 -> VoxCpmQuality.MAX
+            else -> VoxCpmQuality.FINAL
+        }
+        onProgress("VoxCPM2 Fast GPU (4x parallel · 0/$total)...", 1)
+
+        val jobs = activeIndices.map { idx ->
+            async {
+                sem.withPermit {
+                    TaskPauseController.awaitIfPaused()
+                    val seg = allSegments[idx]
+                    val voice = seg.assignedVoiceId.ifBlank { config.ttsVoiceId }
+                    val cacheKey = buildSegmentCacheKey(
+                        engine = TtsEngineType.VOXCPM2,
+                        voice = voice,
+                        ratePercent = config.ttsRatePercent,
+                        pitchHz = config.ttsPitchHz,
+                        flowMode = SynthesisFlowMode.CLASSIC,
+                        text = seg.burmeseText
+                    )
+                    val wavFile = File(ttsDir, "seg_${seg.orderIndex}_$cacheKey.wav")
+                    val readySeg = if (wavFile.exists() && wavFile.length() > 1000L) {
+                        val dur = AudioPcmDsp.readWavDurationMs(wavFile)
+                        if (dur > 0L) {
+                            seg.copy(ttsAudioPath = wavFile.absolutePath, ttsDurationMs = dur, status = SegmentStatus.TTS_READY.name)
+                        } else null
+                    } else null
+
+                    val finalSeg = if (readySeg != null) {
+                        readySeg
+                    } else {
+                        val profile = voiceProfiles.firstOrNull { it.voiceCode == voice || it.id == voice }
+                            ?: voiceProfiles.firstOrNull { it.engineId == TtsEngineType.VOXCPM2.id }
+                        val refFile = profile?.referenceAudioPath?.let(::File)?.takeIf { it.exists() }
+                            ?: throw IllegalStateException("VoxCPM2 အတွက် Reference အသံဖိုင် ရွေးထည့်ပေးပါ။")
+                        VoxCpmClient.synthesizeClone(
+                            serverUrl = settings.voxCpmEndpointUrl,
+                            text = seg.burmeseText,
+                            referenceAudioFile = refFile,
+                            styleInstruction = profile.referenceTranscript.orEmpty(),
+                            gender = profile.gender.ifBlank { "female" },
+                            quality = quality,
+                            outFile = wavFile
+                        )
+                        val durMs = AudioPcmDsp.readWavDurationMs(wavFile)
+                        seg.copy(
+                            ttsAudioPath = wavFile.absolutePath,
+                            ttsDurationMs = durMs,
+                            status = SegmentStatus.TTS_READY.name
+                        )
+                    }
+                    onSegmentReady(finalSeg)
+                    val done = completedCount.incrementAndGet()
+                    onProgress("VoxCPM2 Fast GPU ($done/$total)...", (done * 100) / total.coerceAtLeast(1))
+                    idx to finalSeg
+                }
+            }
+        }
+
+        val updated = allSegments.toMutableList()
+        jobs.awaitAll().forEach { (idx, seg) -> updated[idx] = seg }
+        onProgress("TTS Ready ($total/$total)", 100)
+        updated
     }
 }

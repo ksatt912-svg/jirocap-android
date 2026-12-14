@@ -21,9 +21,32 @@ object HttpClientProvider {
 
     val longRunning: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(45, TimeUnit.SECONDS)
-            .readTimeout(240, TimeUnit.SECONDS)
-            .writeTimeout(180, TimeUnit.SECONDS)
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .writeTimeout(120, TimeUnit.SECONDS)
+            .pingInterval(20, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    val voxCpmFast: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(105, TimeUnit.SECONDS)
+            .pingInterval(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    val voxCpmFastHttp11: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(105, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -50,6 +73,8 @@ object HttpClientProvider {
     fun evictAllPools() {
         runCatching { defaultClient.connectionPool.evictAll() }
         runCatching { longRunning.connectionPool.evictAll() }
+        runCatching { voxCpmFast.connectionPool.evictAll() }
+        runCatching { voxCpmFastHttp11.connectionPool.evictAll() }
         runCatching { http11LongRunning.connectionPool.evictAll() }
         runCatching { streamingDownload.connectionPool.evictAll() }
     }

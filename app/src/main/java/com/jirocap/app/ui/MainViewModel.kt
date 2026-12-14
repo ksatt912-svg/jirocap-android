@@ -16,14 +16,17 @@ import com.jirocap.app.data.settings.AppSettings
 import com.jirocap.app.engine.ai.ApiKeyRotator
 import com.jirocap.app.engine.ai.FetchedGeminiModels
 import com.jirocap.app.engine.ai.GeminiModelCatalog
+import com.jirocap.app.engine.ai.HttpClientProvider
 import com.jirocap.app.engine.ai.KeyTestSummary
 import com.jirocap.app.engine.ai.OcrScriptLanguage
 import com.jirocap.app.engine.tts.NaraTtsClient
 import com.jirocap.app.engine.tts.VoicePreviewManager
 import com.jirocap.app.engine.tts.VoicePreviewUiState
 import com.jirocap.app.util.DiagnosticsLogger
+import com.jirocap.app.util.TaskPauseController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -90,6 +93,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val naraDownloadState: StateFlow<NaraDownloadState> = _naraDownloadState.asStateFlow()
 
     private var lastPipelineAction: (() -> Unit)? = null
+    private var activePipelineJob: Job? = null
+
+    private val _isPipelinePaused = MutableStateFlow(false)
+    val isPipelinePaused: StateFlow<Boolean> = _isPipelinePaused.asStateFlow()
 
     private val voicePreviewManager = VoicePreviewManager(app, viewModelScope)
     val voicePreviewState: StateFlow<VoicePreviewUiState> = voicePreviewManager.state
@@ -343,25 +350,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun runExtract(useOcr: Boolean, lang: OcrScriptLanguage = OcrScriptLanguage.CHINESE) {
         val pid = _selectedProjectId.value ?: return
         lastPipelineAction = { runExtract(useOcr, lang) }
-        viewModelScope.launch { orchestrator.runExtractAudioOrOcr(pid, useOcr, lang) }
+        launchPipelineTask { orchestrator.runExtractAudioOrOcr(pid, useOcr, lang) }
     }
 
     fun runScript(forceReanalyze: Boolean = false) {
         val pid = _selectedProjectId.value ?: return
         lastPipelineAction = { runScript(forceReanalyze) }
-        viewModelScope.launch { orchestrator.runScriptGeneration(pid, forceReanalyze) }
+        launchPipelineTask { orchestrator.runScriptGeneration(pid, forceReanalyze) }
     }
 
     fun runVoice() {
         val pid = _selectedProjectId.value ?: return
         lastPipelineAction = { runVoice() }
-        viewModelScope.launch { orchestrator.runVoiceSynthesis(pid) }
+        launchPipelineTask { orchestrator.runVoiceSynthesis(pid) }
     }
 
     fun runRender() {
         val pid = _selectedProjectId.value ?: return
         lastPipelineAction = { runRender() }
-        viewModelScope.launch { orchestrator.runRenderAndExport(pid, saveToGallery = true) }
+        launchPipelineTask { orchestrator.runRenderAndExport(pid, saveToGallery = true) }
+    }
+
+    private fun launchPipelineTask(block: suspend () -> Unit) {
+        activePipelineJob?.cancel()
+        TaskPauseController.resume()
+        _isPipelinePaused.value = false
+        activePipelineJob = viewModelScope.launch {
+            try {
+                block()
+            } finally {
+                TaskPauseController.resume()
+                _isPipelinePaused.value = false
+            }
+        }
+    }
+
+    fun togglePausePipeline() {
+        if (_isPipelinePaused.value) {
+            TaskPauseController.resume()
+            _isPipelinePaused.value = false
+            DiagnosticsLogger.info("Pipeline", "Resumed")
+        } else {
+            TaskPauseController.pause()
+            _isPipelinePaused.value = true
+            DiagnosticsLogger.warn("Pipeline", "Paused by user")
+        }
+    }
+
+    fun cancelPipeline() {
+        TaskPauseController.resume()
+        _isPipelinePaused.value = false
+        activePipelineJob?.cancel()
+        activePipelineJob = null
+        HttpClientProvider.evictAllPools()
+        orchestrator.markCancelled()
     }
 
     fun dismissPipelineError() {

@@ -25,6 +25,8 @@ import com.jirocap.app.engine.video.GalleryExportHelper
 import com.jirocap.app.engine.video.RenderEngine
 import com.jirocap.app.service.RenderForegroundService
 import com.jirocap.app.util.DiagnosticsLogger
+import com.jirocap.app.util.TaskPauseController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -75,6 +77,14 @@ class PipelineOrchestrator(
         RenderForegroundService.stop(context)
     }
 
+    fun markCancelled(reason: String = "Stopped by user (completed lines saved; tap again to resume)") {
+        TaskPauseController.resume()
+        DiagnosticsLogger.warn("Pipeline", reason)
+        lastLoggedMsg = ""
+        _progress.value = PipelineProgress(false, _progress.value.stepIndex, reason, 0, null)
+        RenderForegroundService.stop(context)
+    }
+
     fun clearError() {
         val cur = _progress.value
         if (!cur.isRunning && cur.error != null) {
@@ -122,6 +132,9 @@ class PipelineOrchestrator(
                 )
             )
             finish(2, "Extracted ${segments.size} lines")
+        } catch (ce: CancellationException) {
+            markCancelled()
+            throw ce
         } catch (t: Throwable) {
             fail(1, t)
         }
@@ -351,6 +364,9 @@ class PipelineOrchestrator(
                     finish(3, "Recap translation complete (${updated.size} lines)")
                 }
             }
+        } catch (ce: CancellationException) {
+            markCancelled()
+            throw ce
         } catch (t: Throwable) {
             fail(2, t)
         }
@@ -371,12 +387,16 @@ class PipelineOrchestrator(
                 renderConfig = renderCfg,
                 settings = settings,
                 voiceProfiles = profiles,
-                workflowMode = project.mode()
+                workflowMode = project.mode(),
+                onSegmentReady = { seg -> db.segmentDao().upsert(seg) }
             ) { msg, pct -> report(3, msg, pct) }
 
             db.segmentDao().upsertAll(updated)
             db.projectDao().update(project.copy(currentStep = 4, updatedAtMs = System.currentTimeMillis()))
             finish(4, "Voiceover ready")
+        } catch (ce: CancellationException) {
+            markCancelled()
+            throw ce
         } catch (t: Throwable) {
             fail(3, t)
         }
@@ -405,6 +425,9 @@ class PipelineOrchestrator(
             db.segmentDao().upsertAll(segments.map { byId[it.id] ?: it })
             db.projectDao().update(project.copy(customAudioPath = audioFile.absolutePath, currentStep = 4, updatedAtMs = System.currentTimeMillis()))
             finish(4, "Own Voice Smart Split ready (${splits.size} parts)")
+        } catch (ce: CancellationException) {
+            markCancelled()
+            throw ce
         } catch (t: Throwable) {
             fail(3, t)
         }
@@ -432,6 +455,9 @@ class PipelineOrchestrator(
             }
             db.projectDao().update(project.copy(outputVideoPath = outMp4.absolutePath, updatedAtMs = System.currentTimeMillis()))
             finish(4, "Exported to Gallery: ${outMp4.name}")
+        } catch (ce: CancellationException) {
+            markCancelled()
+            throw ce
         } catch (t: Throwable) {
             fail(4, t)
         }
