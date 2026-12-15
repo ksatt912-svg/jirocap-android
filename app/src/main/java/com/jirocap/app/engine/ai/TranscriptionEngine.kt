@@ -200,6 +200,7 @@ object TranscriptionEngine {
         if (entries.isEmpty()) return emptyList()
         val out = mutableListOf<Pair<Long, String>>()
         var curStart = entries.first().first
+        var prevStart = curStart
         var curText = entries.first().second.trim()
 
         for (idx in 1 until entries.size) {
@@ -207,23 +208,28 @@ object TranscriptionEngine {
             val nextText = rawNext.trim()
             if (nextText.isEmpty()) continue
 
-            val gapMs = (nextStart - curStart).coerceAtLeast(0L)
+            val stepGapMs = (nextStart - prevStart).coerceAtLeast(0L)
+            val totalSpanMs = (nextStart - curStart).coerceAtLeast(0L)
             val isPunctOrContraction = startsWithPunctuationOrContraction(nextText)
             val isMidWordSplit = looksLikeMidWordSplit(curText, nextText)
             val curEndsSentence = endsSentence(curText)
 
             val shouldAttachNoSpace = isPunctOrContraction || isMidWordSplit
             val shouldMergeWithSpace = !curEndsSentence &&
-                gapMs <= 7_000L &&
+                stepGapMs <= 7_000L &&
+                totalSpanMs <= 16_000L &&
                 (curText.length + nextText.length + 1) <= 145
 
             if (shouldAttachNoSpace) {
                 curText = curText + nextText
+                prevStart = nextStart
             } else if (shouldMergeWithSpace) {
                 curText = "$curText $nextText"
+                prevStart = nextStart
             } else {
                 out += curStart to curText.trim()
                 curStart = nextStart
+                prevStart = nextStart
                 curText = nextText
             }
         }
