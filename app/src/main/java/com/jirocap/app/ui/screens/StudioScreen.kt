@@ -137,7 +137,17 @@ fun StudioScreen(
     var fontPickerForTitle by remember { mutableStateOf(false) }
 
     val srtPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) viewModel.importSrtUri(uri)
+        if (uri != null) {
+            if (activeProject.mode() == WorkflowMode.ORIGINAL_RECAP) {
+                viewModel.importReferenceSrtUri(uri)
+            } else {
+                viewModel.importSrtUri(uri)
+            }
+        }
+    }
+    val referenceSrtCount by viewModel.referenceSrtCueCount.collectAsState()
+    LaunchedEffect(activeProject.id) {
+        viewModel.refreshReferenceSrtCount(activeProject.id)
     }
     val memoryPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) viewModel.importStoryMemoryUri(uri)
@@ -413,11 +423,19 @@ fun StudioScreen(
                 lang = lang,
                 project = activeProject,
                 segmentCount = segments.size,
+                referenceSrtCount = referenceSrtCount,
                 isBusy = progress.isRunning,
                 onAudioTranscribe = { viewModel.runExtract(useOcr = false) },
                 onOcrExtract = { ocrLang -> viewModel.runExtract(useOcr = true, lang = ocrLang) },
                 onImportSrt = { srtPicker.launch("*/*") },
-                onPasteTranscript = { raw -> viewModel.importTranscriptText(raw) },
+                onPasteTranscript = { raw ->
+                    if (activeProject.mode() == WorkflowMode.ORIGINAL_RECAP) {
+                        viewModel.importReferenceSrtText(raw)
+                    } else {
+                        viewModel.importTranscriptText(raw)
+                    }
+                },
+                onClearReferenceSrt = { viewModel.clearReferenceSrt() },
                 onRunOriginalRecap4Stage = { force -> viewModel.runScript(forceReanalyze = force) },
                 onNext = { currentStep = 2 }
             )
@@ -510,11 +528,13 @@ private fun Step2ExtractPanel(
     lang: String,
     project: ProjectEntity,
     segmentCount: Int,
+    referenceSrtCount: Int,
     isBusy: Boolean,
     onAudioTranscribe: () -> Unit,
     onOcrExtract: (OcrScriptLanguage) -> Unit,
     onImportSrt: () -> Unit,
     onPasteTranscript: (String) -> Unit,
+    onClearReferenceSrt: () -> Unit,
     onRunOriginalRecap4Stage: (Boolean) -> Unit,
     onNext: () -> Unit
 ) {
@@ -578,6 +598,48 @@ private fun Step2ExtractPanel(
                     ),
                     style = MaterialTheme.typography.bodySmall
                 )
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            if (referenceSrtCount > 0) {
+                                JiroStrings.pick(
+                                    lang,
+                                    "Reference SRT ထည့်ပြီး ($referenceSrtCount ကြောင်း · Auto-Part 10m အလိုအလျောက် ဖြတ်ပေးမည်)",
+                                    "Reference SRT loaded ($referenceSrtCount lines · Auto-Part 10m synced)"
+                                )
+                            } else {
+                                JiroStrings.pick(
+                                    lang,
+                                    "Optional: .SRT / Transcript ထည့်ထားနိုင်သည် (နာမည်/စကားပြော ပိုတိကျ · Auto-Part အလိုအလျောက် ခွဲပေးမည်)",
+                                    "Optional: Attach .SRT / Transcript reference (improves names & dialogue · Auto-Part synced)"
+                                )
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (referenceSrtCount > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedButton(onClick = onImportSrt, enabled = !isBusy, modifier = Modifier.weight(1f)) {
+                                Text(JiroStrings.pick(lang, if (referenceSrtCount > 0) "SRT ပြောင်းမည်" else "SRT ဖိုင်ထည့်မည်", if (referenceSrtCount > 0) "Replace .SRT" else "Import .SRT"))
+                            }
+                            OutlinedButton(onClick = { showPasteDialog = true }, enabled = !isBusy, modifier = Modifier.weight(1f)) {
+                                Text(JiroStrings.pick(lang, "Paste ထည့်မည်", "Paste SRT"))
+                            }
+                        }
+                        if (referenceSrtCount > 0) {
+                            TextButton(onClick = onClearReferenceSrt, enabled = !isBusy) {
+                                Text(JiroStrings.pick(lang, "Reference SRT ဖယ်မည်", "Remove Reference SRT"))
+                            }
+                        }
+                    }
+                }
                 Button(onClick = { onRunOriginalRecap4Stage(false) }, enabled = !isBusy, modifier = Modifier.fillMaxWidth()) {
                     Text(JiroStrings.pick(lang, if (segmentCount > 0) "Smart Cache ဖြင့် Script ပြန်ရေးမည်" else "Original Recap 4-Stage စတင်မည်", if (segmentCount > 0) "Re-write Script (Smart Cache)" else "Start 4-Stage Original Recap"))
                 }

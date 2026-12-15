@@ -196,4 +196,35 @@ class OriginalRecapEngineTest {
         assertEquals("ဘုရင်က ဓားဆွဲထုတ်လိုက်တော့တယ်။", accepted["B001"])
         assertEquals("လီယိက ကြမ်းပြင်ပေါ် ချက်ချင်း ဒူးထောက်ချလိုက်တယ်။", accepted["B002"])
     }
+
+    @Test
+    fun sliceReferenceCuesForClipConvertsPart1AndPart2AbsoluteTimesToClipRelativeSeconds() {
+        val fullMovieCues = listOf(
+            SegmentEntity(projectId = "p1", orderIndex = 0, startMs = 10_000L, endMs = 13_500L, originalText = "Part 1 opening line"),
+            SegmentEntity(projectId = "p1", orderIndex = 1, startMs = 590_000L, endMs = 595_000L, originalText = "End of Part 1"),
+            SegmentEntity(projectId = "p1", orderIndex = 2, startMs = 605_000L, endMs = 609_200L, originalText = "Part 2 starts here"),
+            SegmentEntity(projectId = "p1", orderIndex = 3, startMs = 670_000L, endMs = 675_000L, originalText = "Later in Part 2")
+        )
+
+        // Part 1 Clip 1 (0s .. 55s)
+        val p1Clip1 = OriginalRecapEngine.sliceReferenceCuesForClip(fullMovieCues, 0L, 55_000L)
+        assertEquals(1, p1Clip1.size)
+        assertEquals("[10.0s-13.5s] Part 1 opening line", p1Clip1[0])
+
+        // Part 2 Clip 1 (600s .. 655s) -> 605s becomes 5.0s clip-relative!
+        val p2Clip1 = OriginalRecapEngine.sliceReferenceCuesForClip(fullMovieCues, 600_000L, 655_000L)
+        assertEquals(1, p2Clip1.size)
+        assertEquals("[5.0s-9.2s] Part 2 starts here", p2Clip1[0])
+
+        val promptWithRef = OriginalRecapEngine.buildStage1ClipPrompt(
+            clipStartMs = 600_000L,
+            clipDurationMs = 55_000L,
+            recentBeats = emptyList(),
+            storyMemory = "",
+            referenceLines = p2Clip1
+        )
+        assertTrue(promptWithRef.contains("REFERENCE SUBTITLES FOR THIS 55s CLIP"))
+        assertTrue(promptWithRef.contains("[5.0s-9.2s] Part 2 starts here"))
+        assertFalse(promptWithRef.contains("There is NO Whisper transcript"))
+    }
 }

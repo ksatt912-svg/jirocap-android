@@ -83,6 +83,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _importingVideoName = MutableStateFlow<String?>(null)
     val importingVideoName: StateFlow<String?> = _importingVideoName.asStateFlow()
 
+    private val _referenceSrtCueCount = MutableStateFlow(0)
+    val referenceSrtCueCount: StateFlow<Int> = _referenceSrtCueCount.asStateFlow()
+
     data class NaraDownloadState(
         val activeVoiceKey: String? = null,
         val percent: Int = 0,
@@ -181,6 +184,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _selectedProjectId.value = projectId
         _selectedPartIndex.value = null
         _activeTab.value = 1
+        refreshReferenceSrtCount(projectId)
+    }
+
+    fun refreshReferenceSrtCount(projectId: String? = _selectedProjectId.value) {
+        if (projectId == null) {
+            _referenceSrtCueCount.value = 0
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _referenceSrtCueCount.value = orchestrator.loadReferenceSrtCues(projectId).size
+        }
     }
 
     fun clearBanner() {
@@ -314,14 +328,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun importReferenceSrtUri(uri: Uri) {
+        val pid = _selectedProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val text = app.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            importReferenceSrtInternal(pid, text)
+        }
+    }
+
+    fun importReferenceSrtText(rawText: String) {
+        val pid = _selectedProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            importReferenceSrtInternal(pid, rawText)
+        }
+    }
+
+    fun clearReferenceSrt() {
+        val pid = _selectedProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            orchestrator.clearReferenceSrt(pid)
+            _referenceSrtCueCount.value = 0
+            _statusBanner.value = "Cleared optional reference SRT"
+        }
+    }
+
+    private suspend fun importReferenceSrtInternal(projectId: String, rawText: String) {
+        if (rawText.isBlank()) {
+            _statusBanner.value = "Subtitle / Transcript is empty"
+            return
+        }
+        val count = orchestrator.importReferenceSrt(projectId, rawText)
+        _referenceSrtCueCount.value = count
+        _statusBanner.value = if (count > 0) {
+            "Attached $count reference SRT lines (Auto-Part synced)"
+        } else {
+            "No timestamps found (.srt, .vtt, or [00:00:09] text)"
+        }
+    }
+
     private suspend fun importTranscriptTextInternal(projectId: String, rawText: String) {
         if (rawText.isBlank()) {
             _statusBanner.value = "Subtitle / Transcript is empty"
             return
         }
         val count = orchestrator.importSrt(projectId, rawText)
+        _referenceSrtCueCount.value = count
         _statusBanner.value = if (count > 0) {
-            "Imported $count timed lines (smart-merged)"
+            "Imported $count timed lines (smart-merged · Auto-Part ready)"
         } else {
             "No timestamps found (.srt, .vtt, or [00:00:09] text)"
         }

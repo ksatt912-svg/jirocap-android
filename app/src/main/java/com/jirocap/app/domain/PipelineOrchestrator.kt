@@ -113,8 +113,46 @@ class PipelineOrchestrator(
     private fun projectDir(projectId: String): File =
         File(context.filesDir, "projects/$projectId").apply { mkdirs() }
 
-    private fun computeStage1CacheHash(project: ProjectEntity, partIndex: Int? = null): String =
-        "${project.sourceVideoPath}|${project.sourceDurationMs}|part=${partIndex ?: "full"}|stage1_v3"
+    private fun referenceSrtFile(projectId: String): File =
+        File(projectDir(projectId), "reference_subtitles.srt")
+
+    fun loadReferenceSrtCues(projectId: String): List<com.jirocap.app.data.local.SegmentEntity> {
+        val file = referenceSrtFile(projectId)
+        if (!file.exists() || file.length() == 0L) return emptyList()
+        return runCatching { TranscriptionEngine.parseSrt(file.readText(Charsets.UTF_8), projectId) }
+            .getOrDefault(emptyList())
+    }
+
+    suspend fun importReferenceSrt(projectId: String, rawText: String): Int = withContext(Dispatchers.IO) {
+        val project = db.projectDao().getById(projectId) ?: return@withContext 0
+        val parsed = TranscriptionEngine.parseSrt(rawText, projectId)
+        if (parsed.isEmpty()) {
+            DiagnosticsLogger.warn("SRT", "No timed lines found in reference subtitle/transcript")
+            return@withContext 0
+        }
+        referenceSrtFile(projectId).writeText(rawText, Charsets.UTF_8)
+        db.projectDao().update(
+            project.copy(
+                stage1CacheHash = "",
+                updatedAtMs = System.currentTimeMillis()
+            )
+        )
+        DiagnosticsLogger.success("SRT", "Attached ${parsed.size} reference SRT lines (Auto-Part ready)")
+        parsed.size
+    }
+
+    suspend fun clearReferenceSrt(projectId: String) = withContext(Dispatchers.IO) {
+        referenceSrtFile(projectId).delete()
+        val project = db.projectDao().getById(projectId) ?: return@withContext
+        db.projectDao().update(project.copy(stage1CacheHash = "", updatedAtMs = System.currentTimeMillis()))
+        DiagnosticsLogger.info("SRT", "Cleared optional reference SRT")
+    }
+
+    private fun computeStage1CacheHash(project: ProjectEntity, partIndex: Int? = null): String {
+        val refFile = referenceSrtFile(project.id)
+        val refSig = if (refFile.exists() && refFile.length() > 0L) "${refFile.length()}_${refFile.lastModified()}" else "none"
+        return "${project.sourceVideoPath}|${project.sourceDurationMs}|part=${partIndex ?: "full"}|ref=$refSig|stage1_v3"
+    }
 
     suspend fun runExtractAudioOrOcr(
         projectId: String,
@@ -177,6 +215,7 @@ class PipelineOrchestrator(
         }
         db.segmentDao().deleteByProject(projectId)
         db.segmentDao().upsertAll(parsed)
+        referenceSrtFile(projectId).writeText(srtText, Charsets.UTF_8)
         db.projectDao().update(
             project.copy(
                 stage1CacheHash = "",
@@ -231,6 +270,14 @@ class PipelineOrchestrator(
                         )
                     }
 
+                    val refCues = loadReferenceSrtCues(projectId)
+                    if (refCues.isNotEmpty()) {
+                        DiagnosticsLogger.info(
+                            "SRT",
+                            "Using ${refCues.size} reference SRT lines for Original Recap [$partLabel]"
+                        )
+                    }
+
                     val (finalBeats, cast, ledger) = OriginalRecapEngine.runFull4StagePipeline(
                         projectId = projectId,
                         videoPath = project.sourceVideoPath,
@@ -244,6 +291,7 @@ class PipelineOrchestrator(
                         priorTailText = priorTail,
                         rangeStartMs = rangeStartMs,
                         rangeEndMs = rangeEndMs,
+                        referenceSrtCues = refCues,
                         workDir = File(projectDir(projectId), "stage1_tmp")
                     ) { msg, pct -> report(2, msg, pct) }
 
@@ -639,10 +687,28 @@ class PipelineOrchestrator(
                 if (partScriptAlreadyReady) {
                     DiagnosticsLogger.info("Auto10m", "Reusing saved script for $partLabel (resuming at TTS/Render)")
                 } else {
-                    // Non-Original-Recap modes extract audio slice for this 10-minute window
+                    // Non-Original-Recap modes: if a full-movie SRT was imported, slice this 10-min part from it;
+                    // otherwise extract & transcribe audio for this 10-min window.
                     if (curProj.mode() != WorkflowMode.ORIGINAL_RECAP) {
-                        runExtractAudioOrOcr(projectId, useOcr = false, partIndex = pIdx)
-                        if (_progress.value.error != null) return@withContext
+                        val allRef = loadReferenceSrtCues(projectId)
+                        val (rStart, rEnd) = StoryMemoryBridge.computePartRangeMs(curProj.sourceDurationMs, pIdx)
+                        val sliced = allRef
+                            .filter { it.endMs > rStart && it.startMs < rEnd }
+                            .mapIndexed { idx, cue ->
+                                cue.copy(
+                                    id = java.util.UUID.randomUUID().toString(),
+                                    orderIndex = idx,
+                                    beatId = "L${idx + 1}"
+                                )
+                            }
+                        if (sliced.isNotEmpty()) {
+                            DiagnosticsLogger.info("Auto10m", "Sliced ${sliced.size} imported SRT lines for $partLabel")
+                            db.segmentDao().deleteByProject(projectId)
+                            db.segmentDao().upsertAll(sliced)
+                        } else {
+                            runExtractAudioOrOcr(projectId, useOcr = false, partIndex = pIdx)
+                            if (_progress.value.error != null) return@withContext
+                        }
                     }
 
                     runScriptGeneration(projectId, forceReanalyzeVideo = false, partIndex = pIdx)

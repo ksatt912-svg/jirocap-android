@@ -77,18 +77,58 @@ object OriginalRecapEngine {
         return BeatTimingBudget(sayWithinSec = (saySec * 10f).roundToInt() / 10f, maxLetters = maxLetters)
     }
 
+    /**
+     * Slices full-movie reference SRT cues overlapping a 55s clip window [clipStartMs..clipEndMs]
+     * into clip-relative timestamped lines (0.0s..clipDurSec), so Auto 10-Min Parts (Part 1, Part 2, ...)
+     * automatically receive only the exact dialogue cues for each clip.
+     */
+    fun sliceReferenceCuesForClip(
+        allCues: List<SegmentEntity>,
+        clipStartMs: Long,
+        clipEndMs: Long,
+        maxLines: Int = 55,
+        maxChars: Int = 3_800
+    ): List<String> {
+        if (allCues.isEmpty() || clipEndMs <= clipStartMs) return emptyList()
+        val clipDurSec = (clipEndMs - clipStartMs) / 1000.0
+        val out = mutableListOf<String>()
+        var totalChars = 0
+        for (cue in allCues) {
+            if (cue.endMs <= clipStartMs || cue.startMs >= clipEndMs) continue
+            val txt = cue.originalText.trim()
+            if (txt.isEmpty()) continue
+            val relStart = ((cue.startMs - clipStartMs) / 1000.0).coerceIn(0.0, clipDurSec)
+            val relEnd = ((cue.endMs - clipStartMs) / 1000.0).coerceIn(relStart, clipDurSec)
+            val line = String.format(java.util.Locale.US, "[%.1fs-%.1fs] %s", relStart, relEnd, txt)
+            if (out.size >= maxLines || totalChars + line.length > maxChars) break
+            out += line
+            totalChars += line.length + 1
+        }
+        return out
+    }
+
     fun buildStage1ClipPrompt(
         clipStartMs: Long,
         clipDurationMs: Long,
         recentBeats: List<SegmentEntity>,
-        storyMemory: String
+        storyMemory: String,
+        referenceLines: List<String> = emptyList()
     ): String = buildString {
         val clipDurSec = String.format("%.1f", clipDurationMs / 1000.0)
         val clipStartSec = String.format("%.1f", clipStartMs / 1000.0)
         appendLine("You are the ONLY transcript/timestamp/visual-evidence engine for a video storytelling system.")
-        appendLine("There is NO Whisper transcript. Listen to the clip audio yourself and inspect the actual video frames yourself.")
+        if (referenceLines.isEmpty()) {
+            appendLine("There is NO Whisper transcript. Listen to the clip audio yourself and inspect the actual video frames yourself.")
+        } else {
+            appendLine("An OPTIONAL subtitle/dialogue reference for this clip is provided below (in clip-relative seconds).")
+            appendLine("Use it to preserve exact character names, terms, spoken meaning, and tight dialogue timestamps, while STILL inspecting the attached video frames and audio for visual/VFX actions, speaker appearance (CHAR_###), and silent scenes.")
+        }
         appendLine("CLIP FILE-TIME START: ${clipStartSec}s | CLIP DURATION: ${clipDurSec}s")
         appendLine("RETURN A CHRONOLOGICAL `beats` TIMELINE THAT COVERS THE WHOLE CLIP, from 0.0 to ${clipDurSec}s.")
+        if (referenceLines.isNotEmpty()) {
+            appendLine("REFERENCE SUBTITLES FOR THIS 55s CLIP (clip-relative seconds):")
+            referenceLines.forEach { appendLine("  $it") }
+        }
         appendLine("NON-NEGOTIABLE TIMESTAMP RULES:")
         appendLine("1. YOU own the timestamps. Use actual video/audio timing relative to clip start.")
         appendLine("2. Dialogue: listen to audio and transcribe EVERY meaningful spoken line/turn with exact start_sec and end_sec.")
@@ -592,6 +632,7 @@ object OriginalRecapEngine {
         priorTailText: String = "",
         rangeStartMs: Long = 0L,
         rangeEndMs: Long = durationMs,
+        referenceSrtCues: List<SegmentEntity> = emptyList(),
         workDir: File? = null,
         onProgress: (String, Int) -> Unit
     ): Triple<List<SegmentEntity>, List<CastCharacter>, List<ContinuityState>> {
@@ -637,7 +678,8 @@ object OriginalRecapEngine {
                 mediaParts += extractClipKeyframes(videoPath, startMs, endMs, maxFrames = 10)
 
                 val recent = rawBeatsWithClip.takeLast(5).map { it.second }
-                val prompt = buildStage1ClipPrompt(startMs, endMs - startMs, recent, rollingMemory.toString())
+                val refSlice = sliceReferenceCuesForClip(referenceSrtCues, startMs, endMs)
+                val prompt = buildStage1ClipPrompt(startMs, endMs - startMs, recent, rollingMemory.toString(), refSlice)
                 val raw = LlmTranslationEngine.generateText(prompt, settings, mediaParts = mediaParts, requireGemini = true)
                 val parsed = parseStage1ClipJson(raw, startMs, projectId)
                 clipChars[clipIdx] = parsed.characters
