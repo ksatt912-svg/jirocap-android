@@ -117,7 +117,7 @@ fun InteractivePreviewStage(
     onUpdateBoxes: (List<DelogoBox>) -> Unit,
     onUpdatePanZoom: (zoom: Float, panX: Float, panY: Float) -> Unit,
     onUpdateTitlePos: (x: Float, y: Float) -> Unit,
-    onUpdateLogoPos: (x: Float, y: Float) -> Unit = {},
+    onUpdateLogoPos: (x: Float, y: Float) -> Unit = { _, _ -> },
     onUpdateSubtitleY: (y: Float) -> Unit,
     onDragActiveChanged: (Boolean) -> Unit = {},
     sampleSubtitle: String,
