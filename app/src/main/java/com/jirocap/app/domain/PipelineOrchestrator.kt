@@ -168,9 +168,13 @@ class PipelineOrchestrator(
         }
     }
 
-    suspend fun importSrt(projectId: String, srtText: String) = withContext(Dispatchers.IO) {
-        val project = db.projectDao().getById(projectId) ?: return@withContext
+    suspend fun importSrt(projectId: String, srtText: String): Int = withContext(Dispatchers.IO) {
+        val project = db.projectDao().getById(projectId) ?: return@withContext 0
         val parsed = TranscriptionEngine.parseSrt(srtText, projectId)
+        if (parsed.isEmpty()) {
+            DiagnosticsLogger.warn("SRT", "No timed lines found in imported subtitle/transcript")
+            return@withContext 0
+        }
         db.segmentDao().deleteByProject(projectId)
         db.segmentDao().upsertAll(parsed)
         db.projectDao().update(
@@ -180,7 +184,8 @@ class PipelineOrchestrator(
                 updatedAtMs = System.currentTimeMillis()
             )
         )
-        DiagnosticsLogger.success("SRT", "Imported ${parsed.size} subtitle lines")
+        DiagnosticsLogger.success("SRT", "Imported ${parsed.size} timed lines")
+        parsed.size
     }
 
     suspend fun runScriptGeneration(

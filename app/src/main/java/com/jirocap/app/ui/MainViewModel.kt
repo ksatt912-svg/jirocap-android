@@ -303,10 +303,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val pid = _selectedProjectId.value ?: return
         viewModelScope.launch(Dispatchers.IO) {
             val text = app.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
-            if (text.isNotBlank()) {
-                orchestrator.importSrt(pid, text)
-                _statusBanner.value = "SRT imported"
-            }
+            importTranscriptTextInternal(pid, text)
+        }
+    }
+
+    fun importTranscriptText(rawText: String) {
+        val pid = _selectedProjectId.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            importTranscriptTextInternal(pid, rawText)
+        }
+    }
+
+    private suspend fun importTranscriptTextInternal(projectId: String, rawText: String) {
+        if (rawText.isBlank()) {
+            _statusBanner.value = "Subtitle / Transcript is empty"
+            return
+        }
+        val count = orchestrator.importSrt(projectId, rawText)
+        _statusBanner.value = if (count > 0) {
+            "Imported $count timed lines (smart-merged)"
+        } else {
+            "No timestamps found (.srt, .vtt, or [00:00:09] text)"
         }
     }
 

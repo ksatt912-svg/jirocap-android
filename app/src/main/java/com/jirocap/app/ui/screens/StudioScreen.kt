@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -416,6 +417,7 @@ fun StudioScreen(
                 onAudioTranscribe = { viewModel.runExtract(useOcr = false) },
                 onOcrExtract = { ocrLang -> viewModel.runExtract(useOcr = true, lang = ocrLang) },
                 onImportSrt = { srtPicker.launch("*/*") },
+                onPasteTranscript = { raw -> viewModel.importTranscriptText(raw) },
                 onRunOriginalRecap4Stage = { force -> viewModel.runScript(forceReanalyze = force) },
                 onNext = { currentStep = 2 }
             )
@@ -512,9 +514,59 @@ private fun Step2ExtractPanel(
     onAudioTranscribe: () -> Unit,
     onOcrExtract: (OcrScriptLanguage) -> Unit,
     onImportSrt: () -> Unit,
+    onPasteTranscript: (String) -> Unit,
     onRunOriginalRecap4Stage: (Boolean) -> Unit,
     onNext: () -> Unit
 ) {
+    var showPasteDialog by remember { mutableStateOf(false) }
+    var pasteBuffer by remember { mutableStateOf("") }
+
+    if (showPasteDialog) {
+        AlertDialog(
+            onDismissRequest = { showPasteDialog = false },
+            title = {
+                Text(JiroStrings.pick(lang, "SRT / YouTube Transcript Paste ထည့်မည်", "Paste SRT / YouTube Transcript"))
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        JiroStrings.pick(
+                            lang,
+                            ".srt, .vtt သို့မဟုတ် [00:00:09] YouTube transcript ကို Copy ယူပြီး Paste ထည့်ပါ — ပြတ်နေသောစာကြောင်းများကို အလိုအလျောက် တွဲပေးပါမည်။",
+                            "Paste .srt, .vtt, or [00:00:09] YouTube transcript — broken fragments auto-merge into full lines."
+                        ),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedTextField(
+                        value = pasteBuffer,
+                        onValueChange = { pasteBuffer = it },
+                        placeholder = { Text("[00:00:02] Help! Is anyone there?\n[00:00:09] I'm tied up...") },
+                        minLines = 6,
+                        maxLines = 10,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onPasteTranscript(pasteBuffer)
+                        pasteBuffer = ""
+                        showPasteDialog = false
+                    },
+                    enabled = pasteBuffer.isNotBlank()
+                ) {
+                    Text(JiroStrings.pick(lang, "ထည့်မည်", "Import"))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPasteDialog = false }) {
+                    Text(JiroStrings.pick(lang, "ပိတ်မည်", "Cancel"))
+                }
+            }
+        )
+    }
+
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface), modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             if (project.mode() == WorkflowMode.ORIGINAL_RECAP) {
@@ -547,7 +599,10 @@ private fun Step2ExtractPanel(
                     }
                 }
                 OutlinedButton(onClick = onImportSrt, enabled = !isBusy, modifier = Modifier.fillMaxWidth()) {
-                    Text(JiroStrings.pick(lang, "SRT ဖိုင် ရွေးထည့်မည်", "Import .SRT Subtitle File"))
+                    Text(JiroStrings.pick(lang, "SRT / VTT / YT Transcript (.srt/.vtt/.txt) ဖိုင်ထည့်မည်", "Import .SRT / .VTT / YT Transcript (.txt)"))
+                }
+                OutlinedButton(onClick = { showPasteDialog = true }, enabled = !isBusy, modifier = Modifier.fillMaxWidth()) {
+                    Text(JiroStrings.pick(lang, "YT Transcript / SRT စာသား Paste ထည့်မည်", "Paste YT Transcript / SRT Text"))
                 }
             }
             if (segmentCount > 0) {
