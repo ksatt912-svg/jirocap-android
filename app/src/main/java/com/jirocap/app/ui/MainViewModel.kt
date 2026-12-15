@@ -1,7 +1,6 @@
 package com.jirocap.app.ui
 
 import android.app.Application
-import android.media.MediaMetadataRetriever
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -23,6 +22,7 @@ import com.jirocap.app.engine.ai.StoryMemoryBridge
 import com.jirocap.app.engine.tts.NaraTtsClient
 import com.jirocap.app.engine.tts.VoicePreviewManager
 import com.jirocap.app.engine.tts.VoicePreviewUiState
+import com.jirocap.app.engine.video.VideoOrientationUtils
 import com.jirocap.app.util.DiagnosticsLogger
 import com.jirocap.app.util.TaskPauseController
 import kotlinx.coroutines.Dispatchers
@@ -210,18 +210,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     dest.outputStream().use { out -> inp.copyTo(out) }
                 } ?: error("Cannot read selected video file")
 
-                val retriever = MediaMetadataRetriever()
-                var dur = 0L
-                var w = 1280
-                var h = 720
-                try {
-                    retriever.setDataSource(dest.absolutePath)
-                    dur = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                    w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 1280
-                    h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 720
-                } finally {
-                    runCatching { retriever.release() }
-                }
+                val meta = VideoOrientationUtils.probeDisplayMeta(dest.absolutePath)
+                val dur = meta.durationMs
+                val w = meta.displayWidth
+                val h = meta.displayHeight
 
                 val snap = settingsStore.getSnapshot()
                 val cleanTitle = displayName.substringBeforeLast(".").ifBlank { "JiroCap_${id.take(5)}" }
@@ -245,7 +237,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 db.renderConfigDao().upsert(renderCfg)
                 _selectedProjectId.value = id
                 _activeTab.value = 1
-                DiagnosticsLogger.success("Import", "Loaded $cleanTitle (${dur / 1000}s, ${w}x$h)")
+                DiagnosticsLogger.success("Import", "Loaded $cleanTitle (${dur / 1000}s, ${w}x$h, rot=${meta.rotationDegrees}°)")
             } catch (t: Throwable) {
                 _statusBanner.value = "Video import failed: ${t.message}"
                 DiagnosticsLogger.error("Import", "Video import failed", t)

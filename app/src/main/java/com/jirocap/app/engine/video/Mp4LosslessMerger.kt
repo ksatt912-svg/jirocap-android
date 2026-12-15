@@ -4,6 +4,7 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import com.jirocap.app.util.DiagnosticsLogger
 import java.io.File
 import java.nio.ByteBuffer
 import kotlin.math.max
@@ -41,11 +42,13 @@ object Mp4LosslessMerger {
                     var vDefaultFrameUs = 41_667L
                     var aDefaultFrameUs = 21_333L
 
+                    var firstVideoFormat: MediaFormat? = null
                     for (t in 0 until extractor.trackCount) {
                         val fmt = extractor.getTrackFormat(t)
                         val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
                         if (mime.startsWith("video/") && vIn < 0) {
                             vIn = t
+                            firstVideoFormat = fmt
                             if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
                                 vDeclaredDurUs = fmt.getLong(MediaFormat.KEY_DURATION)
                             }
@@ -67,7 +70,13 @@ object Mp4LosslessMerger {
                             if (idx == 0) audioTrackOut = muxer.addTrack(fmt)
                         }
                     }
-                    if (idx == 0) muxer.start()
+                    if (idx == 0) {
+                        // Preserve MP4 container display orientation (0/90/180/270) — MediaMuxer.addTrack ignores KEY_ROTATION
+                        val orientationHint = VideoOrientationUtils.extractRotationDegrees(chunk, firstVideoFormat)
+                        muxer.setOrientationHint(orientationHint)
+                        DiagnosticsLogger.info("Merge", "Merging ${chunkFiles.size} MP4 chunks (orientationHint=${orientationHint}°)")
+                        muxer.start()
+                    }
 
                     var maxV = 0L
                     var prevV = -1L

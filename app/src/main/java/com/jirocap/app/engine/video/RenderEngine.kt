@@ -15,6 +15,7 @@ import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.SpeedChangeEffect
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
@@ -115,6 +116,25 @@ object RenderEngine {
         )
 
         onProgress("Building GPU video pipeline...", 28)
+        val sourceMeta = VideoOrientationUtils.probeDisplayMeta(
+            videoPath = project.sourceVideoPath,
+            fallbackWidth = project.sourceWidth,
+            fallbackHeight = project.sourceHeight,
+            fallbackDurationMs = project.sourceDurationMs
+        )
+        val displayW = sourceMeta.displayWidth
+        val displayH = sourceMeta.displayHeight
+        val isPortraitTarget = VideoOrientationUtils.isPortraitOutput(
+            displaySrcW = displayW,
+            displaySrcH = displayH,
+            aspectRatio = renderConfig.toCropConfig().aspectRatio,
+            resolution = com.jirocap.app.data.local.ExportResolution.fromId(renderConfig.exportResolutionId)
+        )
+        DiagnosticsLogger.info(
+            "Render",
+            "Source: coded=${sourceMeta.rawWidth}x${sourceMeta.rawHeight} rot=${sourceMeta.rotationDegrees}° -> display=${displayW}x${displayH} (portraitTarget=$isPortraitTarget)"
+        )
+
         val chunks = partitionClipsIntoChunks(plan.clips)
         val freezeDir = File(workDir, "freeze_frames").apply { mkdirs() }
         val retriever = if (plan.freezeCount > 0) {
@@ -123,10 +143,13 @@ object RenderEngine {
 
         val chunkMp4s = mutableListOf<File>()
         try {
+            var usePortraitEncoding = true
             if (chunks.size == 1) {
-                val composition = buildChunkComposition(
+                fun makeSingleComposition(): Composition = buildChunkComposition(
                     context = context,
                     project = project,
+                    displayW = displayW,
+                    displayH = displayH,
                     renderConfig = renderConfig,
                     clips = chunks[0],
                     allSubtitleCues = plan.subtitleCues,
@@ -135,8 +158,34 @@ object RenderEngine {
                     retriever = retriever,
                     chunkIndex = 0
                 )
-                runTransformerComposition(context, composition, outputMp4) { pct ->
-                    onProgress("Rendering GPU video ($pct%)...", 30 + (pct * 68) / 100)
+                try {
+                    runTransformerComposition(
+                        context = context,
+                        composition = makeSingleComposition(),
+                        outputFile = outputMp4,
+                        portraitEncodingEnabled = usePortraitEncoding
+                    ) { pct ->
+                        onProgress("Rendering GPU video ($pct%)...", 30 + (pct * 68) / 100)
+                    }
+                } catch (e: ExportException) {
+                    if (isPortraitTarget && usePortraitEncoding && VideoOrientationUtils.isEncoderCompatibilityError(e.errorCode)) {
+                        DiagnosticsLogger.warn(
+                            "Render",
+                            "Hardware encoder rejected native portrait (${e.errorCodeName}); retrying with landscape+orientation metadata fallback"
+                        )
+                        runCatching { outputMp4.delete() }
+                        usePortraitEncoding = false
+                        runTransformerComposition(
+                            context = context,
+                            composition = makeSingleComposition(),
+                            outputFile = outputMp4,
+                            portraitEncodingEnabled = false
+                        ) { pct ->
+                            onProgress("Rendering GPU video ($pct%)...", 30 + (pct * 68) / 100)
+                        }
+                    } else {
+                        throw e
+                    }
                 }
             } else {
                 DiagnosticsLogger.log("Render", "Chunked lossless export: ${chunks.size} chunks (${plan.clips.size} clips)")
@@ -147,9 +196,11 @@ object RenderEngine {
                     AudioPcmDsp.sliceWavFileMono(masterWav, chunkStartMs, chunkEndMs, chunkWav)
 
                     val chunkMp4 = File(workDir, "chunk_${cIdx}.mp4")
-                    val composition = buildChunkComposition(
+                    fun makeChunkComposition(): Composition = buildChunkComposition(
                         context = context,
                         project = project,
+                        displayW = displayW,
+                        displayH = displayH,
                         renderConfig = renderConfig,
                         clips = chunkClips,
                         allSubtitleCues = plan.subtitleCues,
@@ -158,9 +209,36 @@ object RenderEngine {
                         retriever = retriever,
                         chunkIndex = cIdx
                     )
-                    runTransformerComposition(context, composition, chunkMp4) { pct ->
-                        val overall = 30 + (((cIdx * 100 + pct) * 62) / (chunks.size * 100))
-                        onProgress("Rendering chunk ${cIdx + 1}/${chunks.size} ($pct%)...", overall)
+                    try {
+                        runTransformerComposition(
+                            context = context,
+                            composition = makeChunkComposition(),
+                            outputFile = chunkMp4,
+                            portraitEncodingEnabled = usePortraitEncoding
+                        ) { pct ->
+                            val overall = 30 + (((cIdx * 100 + pct) * 62) / (chunks.size * 100))
+                            onProgress("Rendering chunk ${cIdx + 1}/${chunks.size} ($pct%)...", overall)
+                        }
+                    } catch (e: ExportException) {
+                        if (cIdx == 0 && isPortraitTarget && usePortraitEncoding && VideoOrientationUtils.isEncoderCompatibilityError(e.errorCode)) {
+                            DiagnosticsLogger.warn(
+                                "Render",
+                                "Hardware encoder rejected native portrait on chunk 1 (${e.errorCodeName}); switching all chunks to metadata rotation fallback"
+                            )
+                            runCatching { chunkMp4.delete() }
+                            usePortraitEncoding = false
+                            runTransformerComposition(
+                                context = context,
+                                composition = makeChunkComposition(),
+                                outputFile = chunkMp4,
+                                portraitEncodingEnabled = false
+                            ) { pct ->
+                                val overall = 30 + (((cIdx * 100 + pct) * 62) / (chunks.size * 100))
+                                onProgress("Rendering chunk ${cIdx + 1}/${chunks.size} ($pct%)...", overall)
+                            }
+                        } else {
+                            throw e
+                        }
                     }
                     chunkMp4s += chunkMp4
                     runCatching { chunkWav.delete() }
@@ -173,7 +251,11 @@ object RenderEngine {
             chunkMp4s.forEach { runCatching { it.delete() } }
         }
 
-        DiagnosticsLogger.success("Render", "Exported ${outputMp4.name} (${outputMp4.length() / 1024} KB)")
+        val outMeta = VideoOrientationUtils.probeDisplayMeta(outputMp4.absolutePath)
+        DiagnosticsLogger.success(
+            "Render",
+            "Exported ${outputMp4.name} (${outputMp4.length() / 1024} KB · coded=${outMeta.rawWidth}x${outMeta.rawHeight}, rot=${outMeta.rotationDegrees}°, display=${outMeta.displayWidth}x${outMeta.displayHeight})"
+        )
         onProgress("Render Complete", 100)
         outputMp4
     }
@@ -201,6 +283,8 @@ object RenderEngine {
     private fun buildChunkComposition(
         context: Context,
         project: ProjectEntity,
+        displayW: Int,
+        displayH: Int,
         renderConfig: RenderConfigEntity,
         clips: List<PlannedVideoClip>,
         allSubtitleCues: List<TimedSubtitleCue>,
@@ -218,8 +302,8 @@ object RenderEngine {
             val clipDurUs = clipDurMs * 1_000L
             val baseEffects = RenderEffectBuilder.buildClipVideoEffects(
                 renderConfig = renderConfig,
-                srcW = project.sourceWidth,
-                srcH = project.sourceHeight,
+                srcW = displayW,
+                srcH = displayH,
                 freezeZoomStart = clip.freezeZoomStart,
                 freezeZoomEnd = clip.freezeZoomEnd,
                 clipDurationUs = clipDurUs
@@ -232,8 +316,8 @@ object RenderEngine {
                         ?: r.getFrameAtTime(clip.srcStartMs * 1_000L, MediaMetadataRetriever.OPTION_CLOSEST)
                 }
                 val bmp = extracted ?: Bitmap.createBitmap(
-                    project.sourceWidth.coerceIn(128, 1920),
-                    project.sourceHeight.coerceIn(128, 1920),
+                    displayW.coerceIn(128, 1920),
+                    displayH.coerceIn(128, 1920),
                     Bitmap.Config.ARGB_8888
                 ).also { Canvas(it).drawColor(renderConfig.canvasBgColorHex.toInt()) }
 
@@ -302,6 +386,7 @@ object RenderEngine {
         context: Context,
         composition: Composition,
         outputFile: File,
+        portraitEncodingEnabled: Boolean = true,
         onPercent: (Int) -> Unit
     ) {
         val done = CompletableDeferred<Unit>()
@@ -309,9 +394,15 @@ object RenderEngine {
         var transformerRef: Transformer? = null
 
         withContext(Dispatchers.Main) {
+            val encoderFactory = DefaultEncoderFactory.Builder(context.applicationContext)
+                .setEnableFallback(true)
+                .build()
             val transformer = Transformer.Builder(context)
+                .setEncoderFactory(encoderFactory)
                 .setVideoMimeType(MimeTypes.VIDEO_H264)
                 .setAudioMimeType(MimeTypes.AUDIO_AAC)
+                .setPortraitEncodingEnabled(portraitEncodingEnabled)
+                .setMaxDelayBetweenMuxerSamplesMs(C.TIME_UNSET)
                 .addListener(object : Transformer.Listener {
                     override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                         if (!done.isCompleted) done.complete(Unit)
