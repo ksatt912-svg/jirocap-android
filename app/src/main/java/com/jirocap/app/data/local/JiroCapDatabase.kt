@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [
@@ -12,7 +14,7 @@ import androidx.room.RoomDatabase
         RenderConfigEntity::class,
         VoiceProfileEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = true
 )
 abstract class JiroCapDatabase : RoomDatabase() {
@@ -25,13 +27,23 @@ abstract class JiroCapDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: JiroCapDatabase? = null
 
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE render_configs ADD COLUMN logoConfigJson TEXT NOT NULL DEFAULT '{}'")
+            }
+        }
+
         fun getInstance(context: Context): JiroCapDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     JiroCapDatabase::class.java,
                     "jirocap_studio.db"
-                ).fallbackToDestructiveMigration().build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .fallbackToDestructiveMigration()
+                    .build()
+                    .also { INSTANCE = it }
             }
     }
 }

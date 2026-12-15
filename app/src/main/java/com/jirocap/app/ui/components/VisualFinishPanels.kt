@@ -70,6 +70,7 @@ fun VisualFinishPanels(
     onUpdateBoxes: (List<DelogoBox>) -> Unit,
     onUpdateConfig: ((RenderConfigEntity) -> RenderConfigEntity) -> Unit,
     onPickCustomFont: (forTitle: Boolean) -> Unit,
+    onPickLogoImage: () -> Unit,
     onRenderExport: () -> Unit,
     isRendering: Boolean
 ) {
@@ -79,6 +80,7 @@ fun VisualFinishPanels(
         JiroStrings.pick(lang, "Ratio / Crop", "Ratio Crop"),
         JiroStrings.pick(lang, "ဘောင် (Frame)", "Frame"),
         JiroStrings.pick(lang, "ခေါင်းစဉ် (Title)", "Title"),
+        JiroStrings.pick(lang, "Logo (တံဆိပ်)", "Logo"),
         JiroStrings.pick(lang, "စာတန်း (Sub)", "Subtitle"),
         JiroStrings.pick(lang, "Fair Use & Export", "Fair Use")
     )
@@ -112,8 +114,9 @@ fun VisualFinishPanels(
                     1 -> RatioCropPanel(lang, renderConfig, onUpdateConfig)
                     2 -> FrameBorderPanel(lang, renderConfig, onUpdateConfig)
                     3 -> TitleBannerPanel(lang, renderConfig, onUpdateConfig) { onPickCustomFont(true) }
-                    4 -> SubtitleStylePanel(lang, renderConfig, onUpdateConfig) { onPickCustomFont(false) }
-                    5 -> FairUseExportPanel(lang, mode, renderConfig, onUpdateConfig)
+                    4 -> LogoBannerPanel(lang, renderConfig, onUpdateConfig, onPickLogoImage)
+                    5 -> SubtitleStylePanel(lang, renderConfig, onUpdateConfig) { onPickCustomFont(false) }
+                    6 -> FairUseExportPanel(lang, mode, renderConfig, onUpdateConfig)
                 }
             }
         }
@@ -376,8 +379,10 @@ private fun TitleBannerPanel(
     OutlinedTextField(
         value = t.text,
         onValueChange = { save(t.copy(text = it)) },
-        label = { Text(JiroStrings.pick(lang, "Title စာသား (မြန်မာ/English)", "Title Text")) },
-        singleLine = true,
+        label = { Text(JiroStrings.pick(lang, "Title စာသား (Enter နှိပ်ပြီး ၂ ကြောင်းခွဲနိုင်သည်)", "Title Text (multi-line supported)")) },
+        singleLine = false,
+        minLines = 2,
+        maxLines = 4,
         modifier = Modifier.fillMaxWidth()
     )
 
@@ -410,13 +415,182 @@ private fun TitleBannerPanel(
     }
 
     Text("${JiroStrings.pick(lang, "စာလုံးအရွယ်", "Font Size")}: ${t.fontSizeSp.roundToInt()} sp")
-    Slider(value = t.fontSizeSp, onValueChange = { save(t.copy(fontSizeSp = it)) }, valueRange = 16f..48f)
+    Slider(
+        value = t.fontSizeSp.coerceIn(10f, 36f),
+        onValueChange = { save(t.copy(fontSizeSp = it)) },
+        valueRange = 10f..36f
+    )
+
+    Text("${JiroStrings.pick(lang, "Box အကျယ်", "Max Box Width")}: ${(t.maxWidthFraction * 100).roundToInt()}%")
+    Slider(
+        value = t.maxWidthFraction.coerceIn(0.35f, 0.92f),
+        onValueChange = { save(t.copy(maxWidthFraction = it)) },
+        valueRange = 0.35f..0.92f
+    )
+
+    Text(JiroStrings.pick(lang, "စာသားညှိပုံ (Align) & အမြန်နေရာချ", "Align & Quick Position"), fontWeight = FontWeight.SemiBold)
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        listOf(
+            "left" to JiroStrings.pick(lang, "ဘယ်ညှိ", "Left"),
+            "center" to JiroStrings.pick(lang, "အလယ်ညှိ", "Center"),
+            "right" to JiroStrings.pick(lang, "ညာညှိ", "Right")
+        ).forEach { (alignId, label) ->
+            FilterChip(
+                selected = t.textAlign == alignId,
+                onClick = { save(t.copy(textAlign = alignId)) },
+                label = { Text(label) }
+            )
+        }
+    }
+
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        listOf(
+            Triple(0.38f, 0.10f, JiroStrings.pick(lang, "ဘယ်အပေါ်", "Top-Left")),
+            Triple(0.50f, 0.10f, JiroStrings.pick(lang, "အပေါ်အလယ်", "Top-Center")),
+            Triple(0.62f, 0.10f, JiroStrings.pick(lang, "ညာအပေါ်", "Top-Right")),
+            Triple(0.50f, 0.50f, JiroStrings.pick(lang, "အလယ်", "Center")),
+            Triple(0.50f, 0.78f, JiroStrings.pick(lang, "အောက်", "Lower"))
+        ).forEach { (px, py, label) ->
+            FilterChip(
+                selected = kotlin.math.abs(t.posX - px) < 0.04f && kotlin.math.abs(t.posY - py) < 0.04f,
+                onClick = { save(t.copy(posX = px, posY = py)) },
+                label = { Text(label) }
+            )
+        }
+    }
+
+    Text("${JiroStrings.pick(lang, "ဘယ်-ညာ (X)", "Horizontal X")}: ${(t.posX * 100).roundToInt()}% · ${JiroStrings.pick(lang, "အပေါ်-အောက် (Y)", "Vertical Y")}: ${(t.posY * 100).roundToInt()}%")
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        Slider(
+            value = t.posX.coerceIn(0.05f, 0.95f),
+            onValueChange = { save(t.copy(posX = it)) },
+            valueRange = 0.05f..0.95f,
+            modifier = Modifier.weight(1f)
+        )
+        Slider(
+            value = t.posY.coerceIn(0.05f, 0.95f),
+            onValueChange = { save(t.copy(posY = it)) },
+            valueRange = 0.05f..0.95f,
+            modifier = Modifier.weight(1f)
+        )
+    }
+
+    Text(JiroStrings.pick(lang, "စာသားအရောင်", "Title Color"), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+    SubtitleColorSwatchRow(
+        swatches = listOf(
+            0xFFFFFFFFL to JiroStrings.pick(lang, "အဖြူ", "White"),
+            0xFFFDE047L to JiroStrings.pick(lang, "အဝါ", "Yellow"),
+            0xFFFBBF24L to JiroStrings.pick(lang, "ရွှေရောင်", "Gold"),
+            0xFF38BDF8L to JiroStrings.pick(lang, "မိုးပြာ", "Cyan")
+        ),
+        selectedHex = t.textColorHex,
+        onSelect = { hex -> save(t.copy(textColorHex = hex)) }
+    )
 
     Text("${JiroStrings.pick(lang, "နောက်ခံ Box မြင်သာမှု", "Background Opacity")}: ${(t.bgOpacity * 100).roundToInt()}%")
     Slider(value = t.bgOpacity, onValueChange = { save(t.copy(bgOpacity = it)) }, valueRange = 0f..1f)
 
     OutlinedButton(onClick = onPickCustomFont) {
         Text(JiroStrings.pick(lang, "ကိုယ်ပိုင် Font (.ttf/.otf) ရွေးမည်", "Import Custom Font (.ttf/.otf)"))
+    }
+}
+
+@Composable
+private fun LogoBannerPanel(
+    lang: String,
+    cfg: RenderConfigEntity,
+    onUpdateConfig: ((RenderConfigEntity) -> RenderConfigEntity) -> Unit,
+    onPickLogoImage: () -> Unit
+) {
+    val logo = remember(cfg.logoConfigJson) { cfg.toLogoConfig() }
+    fun save(next: com.jirocap.app.data.local.LogoOverlayConfig) {
+        onUpdateConfig { it.copy(logoConfigJson = RenderConfigEntity.encodeLogoConfig(next)) }
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(JiroStrings.pick(lang, "Channel Logo ထည့်မည်", "Enable Channel Logo"), fontWeight = FontWeight.SemiBold)
+        Switch(checked = logo.enabled, onCheckedChange = { save(logo.copy(enabled = it)) })
+    }
+
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        Button(onClick = onPickLogoImage, modifier = Modifier.weight(1f)) {
+            Text(JiroStrings.pick(lang, "Logo ပုံ (PNG/JPG) ရွေးမည်", "Pick Logo Image"))
+        }
+        if (!logo.imagePath.isNullOrBlank()) {
+            OutlinedButton(onClick = { save(logo.copy(enabled = false, imagePath = null)) }) {
+                Text(JiroStrings.pick(lang, "ဖယ်မည်", "Clear"))
+            }
+        }
+    }
+
+    val hasFile = !logo.imagePath.isNullOrBlank() && java.io.File(logo.imagePath).exists()
+    Text(
+        text = if (hasFile) {
+            JiroStrings.pick(lang, "Logo တင်ပြီးပါပြီ — Preview ပေါ်မှာ လက်နဲ့ဆွဲရွှေ့နိုင်ပါသည်", "Logo loaded — drag directly on Preview or use presets below")
+        } else {
+            JiroStrings.pick(lang, "Transparent PNG logo ရွေးပြီး ထောင့်တစ်နေရာမှာ ချထားနိုင်ပါသည်", "Pick a PNG/JPG channel logo to place on the video")
+        },
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+
+    Text("${JiroStrings.pick(lang, "Logo အရွယ်", "Logo Size")}: ${(logo.sizeFraction * 100).roundToInt()}%")
+    Slider(
+        value = logo.sizeFraction.coerceIn(0.06f, 0.34f),
+        onValueChange = { save(logo.copy(sizeFraction = it)) },
+        valueRange = 0.06f..0.34f
+    )
+
+    Text("${JiroStrings.pick(lang, "Logo ထင်ရှားမှု (Opacity)", "Logo Opacity")}: ${(logo.opacity * 100).roundToInt()}%")
+    Slider(
+        value = logo.opacity.coerceIn(0.15f, 1.0f),
+        onValueChange = { save(logo.copy(opacity = it)) },
+        valueRange = 0.15f..1.0f
+    )
+
+    Text(JiroStrings.pick(lang, "ထောင့်အမြန်ရွေး (Quick Corner)", "Quick Corner"), fontWeight = FontWeight.SemiBold)
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        listOf(
+            Triple(0.87f, 0.10f, JiroStrings.pick(lang, "ညာအပေါ်", "Top-Right")),
+            Triple(0.13f, 0.10f, JiroStrings.pick(lang, "ဘယ်အပေါ်", "Top-Left")),
+            Triple(0.87f, 0.86f, JiroStrings.pick(lang, "ညာအောက်", "Bottom-Right")),
+            Triple(0.13f, 0.86f, JiroStrings.pick(lang, "ဘယ်အောက်", "Bottom-Left"))
+        ).forEach { (px, py, label) ->
+            FilterChip(
+                selected = kotlin.math.abs(logo.posX - px) < 0.04f && kotlin.math.abs(logo.posY - py) < 0.04f,
+                onClick = { save(logo.copy(posX = px, posY = py)) },
+                label = { Text(label) }
+            )
+        }
+    }
+
+    Text("${JiroStrings.pick(lang, "ဘယ်-ညာ (X)", "Horizontal X")}: ${(logo.posX * 100).roundToInt()}% · ${JiroStrings.pick(lang, "အပေါ်-အောက် (Y)", "Vertical Y")}: ${(logo.posY * 100).roundToInt()}%")
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        Slider(
+            value = logo.posX.coerceIn(0.05f, 0.95f),
+            onValueChange = { save(logo.copy(posX = it)) },
+            valueRange = 0.05f..0.95f,
+            modifier = Modifier.weight(1f)
+        )
+        Slider(
+            value = logo.posY.coerceIn(0.05f, 0.95f),
+            onValueChange = { save(logo.copy(posY = it)) },
+            valueRange = 0.05f..0.95f,
+            modifier = Modifier.weight(1f)
+        )
     }
 }
 

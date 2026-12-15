@@ -7,6 +7,9 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import androidx.annotation.OptIn
 import androidx.media3.common.util.Size
 import androidx.media3.common.util.UnstableApi
@@ -14,16 +17,19 @@ import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.OverlaySettings
 import com.jirocap.app.data.local.TitleOverlayConfig
 import java.io.File
+import kotlin.math.ceil
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
  * Renders JiroCap Title + optional Episode Badge ({mm}, {n}, {total}) at final output resolution
- * with Myanmar font shaping, custom .ttf/.otf support, and Studio 99 auto-fit width scaling.
+ * with Myanmar font shaping, multi-line wrapping, custom .ttf/.otf support, and safe-edge clamping.
  */
 @OptIn(UnstableApi::class)
 class TitleBannerOverlay(
     private val context: Context,
-    private val config: TitleOverlayConfig
+    private val config: TitleOverlayConfig,
+    private val hasFrame: Boolean = false
 ) : BitmapOverlay() {
     private var curW = -1
     private var curH = -1
@@ -37,82 +43,123 @@ class TitleBannerOverlay(
         curW = vw
         curH = vh
 
-        val mainText = config.text.trim()
-        val epTag = if (config.showEpisodeTag) config.formatEpisodeTag().trim() else ""
-        if (!config.enabled || (mainText.isEmpty() && epTag.isEmpty())) {
+        val safeCfg = config.sanitized()
+        val mainText = safeCfg.text.trim()
+        val epTag = if (safeCfg.showEpisodeTag) safeCfg.formatEpisodeTag().trim() else ""
+        if (!safeCfg.enabled || (mainText.isEmpty() && epTag.isEmpty())) {
             bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
             return
         }
 
-        val tf = resolveTypeface(context, config.fontName, config.customFontPath)
-        val maxBoxWidth = vw * 0.90f
-        val scaleFactor = vw / 720f
-        var textPx = (config.fontSizeSp * 1.45f * scaleFactor).coerceIn(22f, 96f)
+        val tf = resolveTypeface(context, safeCfg.fontName, safeCfg.customFontPath)
+        val baseScale = min(vw, vh).toFloat() / 720f
+        val maxContentW = ((vw * safeCfg.maxWidthFraction) - 36f * baseScale)
+            .roundToInt()
+            .coerceIn(120, (vw * 0.90f).roundToInt())
 
-        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = tf
-            textSize = textPx
-            color = config.textColorHex.toInt()
-            textAlign = Paint.Align.CENTER
-        }
-        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            typeface = tf
-            textSize = textPx
-            color = config.strokeColorHex.toInt()
-            style = Paint.Style.STROKE
-            strokeWidth = (textPx * 0.12f).coerceIn(3f, 10f)
-            strokeJoin = Paint.Join.ROUND
-            textAlign = Paint.Align.CENTER
-        }
+        var textPx = (safeCfg.fontSizeSp * 1.42f * baseScale).coerceIn(16f * baseScale, 76f * baseScale)
+        val minAutoFitPx = (textPx * 0.72f).coerceAtLeast(14f * baseScale)
 
-        val combinedLine = when {
-            epTag.isNotEmpty() && mainText.isNotEmpty() -> "$epTag  ·  $mainText"
+        val combinedText = when {
+            epTag.isNotEmpty() && mainText.isNotEmpty() -> "$epTag · $mainText"
             mainText.isNotEmpty() -> mainText
             else -> epTag
         }
 
-        if (config.autoFit) {
-            while (textPaint.measureText(combinedLine) > maxBoxWidth - 48f && textPx > 18f) {
-                textPx -= 2f
-                textPaint.textSize = textPx
-                strokePaint.textSize = textPx
-                strokePaint.strokeWidth = (textPx * 0.12f).coerceIn(2.5f, 8f)
+        val layoutAlign = when (safeCfg.textAlign) {
+            "left" -> Layout.Alignment.ALIGN_NORMAL
+            "right" -> Layout.Alignment.ALIGN_OPPOSITE
+            else -> Layout.Alignment.ALIGN_CENTER
+        }
+
+        val fillPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = tf
+            textSize = textPx
+            color = safeCfg.textColorHex.toInt()
+        }
+
+        var probeLayout = buildLayout(combinedText, fillPaint, maxContentW, textPx, layoutAlign)
+        if (safeCfg.autoFit) {
+            while (probeLayout.lineCount > 3 && textPx > minAutoFitPx) {
+                textPx = (textPx * 0.92f).coerceAtLeast(minAutoFitPx)
+                fillPaint.textSize = textPx
+                probeLayout = buildLayout(combinedText, fillPaint, maxContentW, textPx, layoutAlign)
             }
         }
 
-        val padH = (26f * scaleFactor).coerceAtLeast(16f)
-        val padV = (14f * scaleFactor).coerceAtLeast(10f)
-        val fm = textPaint.fontMetrics
-        val textW = textPaint.measureText(combinedLine)
-        val boxW = (textW + padH * 2f).coerceIn(80f, maxBoxWidth).roundToInt()
-        val boxH = ((fm.descent - fm.ascent) + padV * 2f).coerceAtLeast(48f).roundToInt()
+        val strokeColor = safeCfg.strokeColorHex.toInt()
+        val hasOutline = Color.alpha(strokeColor) > 0
+        val strokeW = if (hasOutline) (textPx * 0.11f).coerceIn(2f, 7f) else 0f
+
+        val actualMaxLineW = (0 until probeLayout.lineCount)
+            .maxOfOrNull { probeLayout.getLineWidth(it) }
+            ?: maxContentW.toFloat()
+        val contentW = ceil(actualMaxLineW + strokeW * 2f + 4f).toInt().coerceIn(48, maxContentW)
+
+        fillPaint.setShadowLayer(
+            (textPx * 0.08f).coerceIn(1.2f, 4.5f),
+            0f,
+            (textPx * 0.05f).coerceIn(1f, 3f),
+            Color.argb(170, 0, 0, 0)
+        )
+
+        val fillLayout = buildLayout(combinedText, fillPaint, contentW, textPx, layoutAlign)
+        val strokeLayout = if (hasOutline) {
+            val strokePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                typeface = tf
+                textSize = textPx
+                color = strokeColor
+                style = Paint.Style.STROKE
+                strokeWidth = strokeW
+                strokeJoin = Paint.Join.ROUND
+                strokeCap = Paint.Cap.ROUND
+            }
+            buildLayout(combinedText, strokePaint, contentW, textPx, layoutAlign)
+        } else null
+
+        val padH = (textPx * 0.56f).roundToInt().coerceAtLeast(12)
+        val padV = (textPx * 0.34f).roundToInt().coerceAtLeast(8)
+        val boxW = (contentW + padH * 2).coerceIn(64, vw)
+        val boxH = (fillLayout.height + padV * 2).coerceIn(36, vh)
 
         val bmp = Bitmap.createBitmap(boxW, boxH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bmp)
-        if (config.bgOpacity > 0.02f) {
-            val baseBg = config.bgColorHex.toInt()
-            val alpha = (config.bgOpacity.coerceIn(0f, 1f) * 255f).roundToInt()
+        if (safeCfg.bgOpacity > 0.02f) {
+            val baseBg = safeCfg.bgColorHex.toInt()
+            val alpha = (safeCfg.bgOpacity.coerceIn(0f, 1f) * 255f).roundToInt()
             val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.argb(alpha, Color.red(baseBg), Color.green(baseBg), Color.blue(baseBg))
             }
-            val radius = (18f * scaleFactor).coerceAtLeast(10f)
-            canvas.drawRoundRect(RectF(0f, 0f, boxW.toFloat(), boxH.toFloat()), radius, radius, bgPaint)
+            val radius = (textPx * 0.38f).coerceIn(8f, 20f)
+            val rect = RectF(1f, 1f, boxW - 1f, boxH - 1f)
+            canvas.drawRoundRect(rect, radius, radius, bgPaint)
+
             val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
-                strokeWidth = 2.5f
-                color = Color.argb((alpha * 0.8f).roundToInt(), 56, 189, 248)
+                strokeWidth = (1.5f * baseScale).coerceIn(1.2f, 3.0f)
+                color = Color.argb((alpha * 0.45f).roundToInt(), 255, 216, 77)
             }
-            canvas.drawRoundRect(RectF(1.5f, 1.5f, boxW - 1.5f, boxH - 1.5f), radius, radius, borderPaint)
+            canvas.drawRoundRect(rect, radius, radius, borderPaint)
         }
 
-        val cx = boxW / 2f
-        val baseline = padV - fm.ascent
-        canvas.drawText(combinedLine, cx, baseline, strokePaint)
-        canvas.drawText(combinedLine, cx, baseline, textPaint)
+        val dx = ((boxW - contentW) * 0.5f).coerceAtLeast(0f)
+        canvas.save()
+        canvas.translate(dx, padV.toFloat())
+        strokeLayout?.draw(canvas)
+        fillLayout.draw(canvas)
+        canvas.restore()
 
-        // Map normalized UI [0..1]x[0..1] (top-left origin) to Media3 NDC [-1..1]x[-1..1] (center origin, Y up)
-        val ndcX = (config.posX.coerceIn(0.08f, 0.92f) * 2f) - 1f
-        val ndcY = 1f - (config.posY.coerceIn(0.05f, 0.92f) * 2f)
+        val (clampedX, clampedY) = clampNormalizedCenter(
+            posX = safeCfg.posX,
+            posY = safeCfg.posY,
+            boxW = boxW,
+            boxH = boxH,
+            frameW = vw,
+            frameH = vh,
+            safeMargin = if (hasFrame) 0.055f else 0.025f
+        )
+        val ndcX = (clampedX * 2f) - 1f
+        val ndcY = 1f - (clampedY * 2f)
         settings = OverlaySettings.Builder()
             .setBackgroundFrameAnchor(ndcX, ndcY)
             .setOverlayFrameAnchor(0f, 0f)
@@ -123,7 +170,37 @@ class TitleBannerOverlay(
     override fun getBitmap(presentationTimeUs: Long): Bitmap = bitmap
     override fun getOverlaySettings(presentationTimeUs: Long): OverlaySettings = settings
 
+    private fun buildLayout(
+        text: String,
+        paint: TextPaint,
+        width: Int,
+        textPx: Float,
+        alignment: Layout.Alignment
+    ): StaticLayout = StaticLayout.Builder.obtain(text, 0, text.length, paint, width.coerceAtLeast(32))
+        .setAlignment(alignment)
+        .setIncludePad(true)
+        .setLineSpacing((textPx * 0.14f).coerceAtLeast(2f), 1.0f)
+        .build()
+
     companion object {
+        fun clampNormalizedCenter(
+            posX: Float,
+            posY: Float,
+            boxW: Int,
+            boxH: Int,
+            frameW: Int,
+            frameH: Int,
+            safeMargin: Float
+        ): Pair<Float, Float> {
+            val halfW = (boxW.toFloat() / frameW.coerceAtLeast(1).toFloat()) * 0.5f
+            val halfH = (boxH.toFloat() / frameH.coerceAtLeast(1).toFloat()) * 0.5f
+            val minX = (safeMargin + halfW).coerceIn(0.02f, 0.50f)
+            val maxX = (1f - safeMargin - halfW).coerceAtLeast(minX)
+            val minY = (safeMargin + halfH).coerceIn(0.02f, 0.50f)
+            val maxY = (1f - safeMargin - halfH).coerceAtLeast(minY)
+            return posX.coerceIn(minX, maxX) to posY.coerceIn(minY, maxY)
+        }
+
         fun resolveTypeface(context: Context, assetFontName: String, customFontPath: String?): Typeface {
             if (!customFontPath.isNullOrBlank()) {
                 val f = File(customFontPath)

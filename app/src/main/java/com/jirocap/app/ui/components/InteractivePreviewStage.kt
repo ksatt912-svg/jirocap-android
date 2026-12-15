@@ -53,22 +53,29 @@ import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -80,7 +87,9 @@ import com.jirocap.app.data.local.FrameStyleMode
 import com.jirocap.app.data.local.RenderConfigEntity
 import com.jirocap.app.data.local.ScaleFitMode
 import com.jirocap.app.engine.video.GlassFrameSpec
+import com.jirocap.app.engine.video.LogoBurnOverlay
 import com.jirocap.app.engine.video.SubtitleCueSplitter
+import com.jirocap.app.engine.video.TitleBannerOverlay
 import kotlinx.coroutines.delay
 import java.io.File
 import kotlin.math.abs
@@ -108,6 +117,7 @@ fun InteractivePreviewStage(
     onUpdateBoxes: (List<DelogoBox>) -> Unit,
     onUpdatePanZoom: (zoom: Float, panX: Float, panY: Float) -> Unit,
     onUpdateTitlePos: (x: Float, y: Float) -> Unit,
+    onUpdateLogoPos: (x: Float, y: Float) -> Unit = {},
     onUpdateSubtitleY: (y: Float) -> Unit,
     onDragActiveChanged: (Boolean) -> Unit = {},
     sampleSubtitle: String,
@@ -175,6 +185,17 @@ fun InteractivePreviewStage(
 
     val persistedBoxes = remember(renderConfig.delogoBoxesJson) { renderConfig.toDelogoBoxes() }
     val persistedTitle = remember(renderConfig.titleConfigJson) { renderConfig.toTitleConfig() }
+    val persistedLogo = remember(renderConfig.logoConfigJson) { renderConfig.toLogoConfig() }
+    val logoBitmap: ImageBitmap? = remember(persistedLogo.imagePath) {
+        val path = persistedLogo.imagePath
+        if (!path.isNullOrBlank() && File(path).exists()) {
+            LogoBurnOverlay.decodeSampledBitmap(path, 512)?.asImageBitmap()
+        } else null
+    }
+    val titleFontFamily: FontFamily = remember(persistedTitle.fontName, persistedTitle.customFontPath) {
+        val tf = TitleBannerOverlay.resolveTypeface(context, persistedTitle.fontName, persistedTitle.customFontPath)
+        FontFamily(tf)
+    }
     val frameStyle = FrameStyleMode.fromId(renderConfig.frameStyleId)
     val glassSpec = remember(frameStyle) { GlassFrameSpec.forStyle(frameStyle) }
     val frameColor = if (frameStyle == FrameStyleMode.SOLID_BORDER || frameStyle == FrameStyleMode.ROUNDED_BORDER) {
@@ -219,6 +240,16 @@ fun InteractivePreviewStage(
         }
     }
 
+    var isLogoDragging by remember { mutableStateOf(false) }
+    var draftLogoX by remember { mutableFloatStateOf(persistedLogo.posX) }
+    var draftLogoY by remember { mutableFloatStateOf(persistedLogo.posY) }
+    LaunchedEffect(persistedLogo.posX, persistedLogo.posY, isLogoDragging) {
+        if (!isLogoDragging) {
+            draftLogoX = persistedLogo.posX
+            draftLogoY = persistedLogo.posY
+        }
+    }
+
     var isSubDragging by remember { mutableStateOf(false) }
     var draftSubY by remember { mutableFloatStateOf(renderConfig.subtitlePosY) }
     LaunchedEffect(renderConfig.subtitlePosY, isSubDragging) {
@@ -230,6 +261,7 @@ fun InteractivePreviewStage(
     val latestOnSelectBox by rememberUpdatedState(onSelectBox)
     val latestOnUpdateBoxes by rememberUpdatedState(onUpdateBoxes)
     val latestOnUpdateTitlePos by rememberUpdatedState(onUpdateTitlePos)
+    val latestOnUpdateLogoPos by rememberUpdatedState(onUpdateLogoPos)
     val latestOnUpdateSubtitleY by rememberUpdatedState(onUpdateSubtitleY)
     val latestOnDragActiveChanged by rememberUpdatedState(onDragActiveChanged)
 
@@ -579,25 +611,50 @@ fun InteractivePreviewStage(
                     }
                 }
 
-                // Draggable Title Banner Preview (NOT mirrored, 120fps local state)
+                // Draggable Title Banner Preview (NOT mirrored, 120fps local state, exact export scale & bounds)
                 if (persistedTitle.enabled && (persistedTitle.text.isNotBlank() || persistedTitle.showEpisodeTag)) {
+                    val minStagePx = min(stageW, stageH)
                     val combined = buildString {
                         if (persistedTitle.showEpisodeTag) append(persistedTitle.formatEpisodeTag())
                         if (persistedTitle.showEpisodeTag && persistedTitle.text.isNotBlank()) append(" · ")
-                        append(persistedTitle.text)
+                        append(persistedTitle.text.trim())
                     }
+                    val titleTextPx = (persistedTitle.fontSizeSp * 1.42f * (minStagePx / 720f))
+                        .coerceIn(with(density) { 8.5.sp.toPx() }, with(density) { 22.sp.toPx() })
+                    val titleFontSp = with(density) { titleTextPx.toSp() }
+                    val maxTitleWidthDp = with(density) { (stageW * persistedTitle.maxWidthFraction).toDp() }
+                    val titleTextAlign = when (persistedTitle.textAlign) {
+                        "left" -> TextAlign.Start
+                        "right" -> TextAlign.End
+                        else -> TextAlign.Center
+                    }
+                    val titlePadPx = if (frameStyle != FrameStyleMode.NONE) (stageW * 0.045f).roundToInt() else (stageW * 0.02f).roundToInt()
+                    var titleBoxSize by remember { mutableStateOf(IntSize.Zero) }
                     Surface(
-                        color = Color(persistedTitle.bgColorHex.toInt()).copy(alpha = persistedTitle.bgOpacity),
-                        shape = RoundedCornerShape(10.dp),
+                        color = if (persistedTitle.bgOpacity > 0.02f) {
+                            Color(persistedTitle.bgColorHex.toInt()).copy(alpha = persistedTitle.bgOpacity)
+                        } else Color.Transparent,
+                        shape = RoundedCornerShape(7.dp),
                         modifier = Modifier
-                            .align(Alignment.Center)
+                            .align(Alignment.TopStart)
                             .offset {
-                                IntOffset(
-                                    ((draftTitleX - 0.5f) * stageW).roundToInt(),
-                                    ((draftTitleY - 0.5f) * stageH).roundToInt()
-                                )
+                                val w = titleBoxSize.width
+                                val h = titleBoxSize.height
+                                val minX = titlePadPx
+                                val maxX = (stageW.roundToInt() - w - titlePadPx).coerceAtLeast(minX)
+                                val minY = titlePadPx
+                                val maxY = (stageH.roundToInt() - h - titlePadPx).coerceAtLeast(minY)
+                                val cx = (draftTitleX * stageW - w * 0.5f).roundToInt().coerceIn(minX, maxX)
+                                val cy = (draftTitleY * stageH - h * 0.5f).roundToInt().coerceIn(minY, maxY)
+                                IntOffset(cx, cy)
                             }
-                            .border(1.dp, Color(0x9938BDF8), RoundedCornerShape(10.dp))
+                            .onSizeChanged { titleBoxSize = it }
+                            .widthIn(max = maxTitleWidthDp)
+                            .border(
+                                width = if (isTitleDragging) 1.5.dp else 0.8.dp,
+                                color = if (isTitleDragging) Color(0xFF38BDF8) else Color(0x80FFD84D),
+                                shape = RoundedCornerShape(7.dp)
+                            )
                             .pointerInput("title_drag") {
                                 detectDragGestures(
                                     onDragStart = {
@@ -616,17 +673,91 @@ fun InteractivePreviewStage(
                                     }
                                 ) { change, drag ->
                                     change.consume()
-                                    draftTitleX = (draftTitleX + drag.x / latestStageW).coerceIn(0.10f, 0.90f)
-                                    draftTitleY = (draftTitleY + drag.y / latestStageH).coerceIn(0.06f, 0.90f)
+                                    draftTitleX = (draftTitleX + drag.x / latestStageW).coerceIn(0.04f, 0.96f)
+                                    draftTitleY = (draftTitleY + drag.y / latestStageH).coerceIn(0.04f, 0.96f)
                                 }
                             }
                     ) {
                         Text(
                             text = combined,
                             color = Color(persistedTitle.textColorHex.toInt()),
-                            fontSize = (persistedTitle.fontSizeSp * 0.55f).coerceIn(11f, 20f).sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            style = TextStyle(
+                                fontFamily = titleFontFamily,
+                                fontSize = titleFontSp,
+                                lineHeight = titleFontSp * 1.26f,
+                                fontWeight = FontWeight.Bold,
+                                textAlign = titleTextAlign,
+                                shadow = Shadow(
+                                    color = Color(persistedTitle.strokeColorHex.toInt()).copy(alpha = 0.9f),
+                                    offset = Offset(0f, 1f),
+                                    blurRadius = 3f
+                                )
+                            ),
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                // Draggable Logo Preview (NOT mirrored, 120fps local state, exact export size & alpha)
+                if (persistedLogo.enabled && logoBitmap != null) {
+                    val minStagePx = min(stageW, stageH)
+                    val targetBasePx = (minStagePx * persistedLogo.sizeFraction).coerceIn(14f, minStagePx * 0.40f)
+                    val imgAspect = logoBitmap.width.toFloat() / logoBitmap.height.coerceAtLeast(1).toFloat()
+                    val (logoWPx, logoHPx) = if (imgAspect >= 1f) {
+                        (targetBasePx * imgAspect).coerceAtMost(stageW * 0.55f) to targetBasePx
+                    } else {
+                        targetBasePx to (targetBasePx / imgAspect).coerceAtMost(stageH * 0.55f)
+                    }
+                    val logoWDp = with(density) { logoWPx.toDp() }
+                    val logoHDp = with(density) { logoHPx.toDp() }
+                    val logoPadPx = if (frameStyle != FrameStyleMode.NONE) (stageW * 0.045f).roundToInt() else (stageW * 0.02f).roundToInt()
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .offset {
+                                val w = logoWPx.roundToInt()
+                                val h = logoHPx.roundToInt()
+                                val minX = logoPadPx
+                                val maxX = (stageW.roundToInt() - w - logoPadPx).coerceAtLeast(minX)
+                                val minY = logoPadPx
+                                val maxY = (stageH.roundToInt() - h - logoPadPx).coerceAtLeast(minY)
+                                val cx = (draftLogoX * stageW - w * 0.5f).roundToInt().coerceIn(minX, maxX)
+                                val cy = (draftLogoY * stageH - h * 0.5f).roundToInt().coerceIn(minY, maxY)
+                                IntOffset(cx, cy)
+                            }
+                            .size(logoWDp, logoHDp)
+                            .then(
+                                if (isLogoDragging) Modifier.border(1.5.dp, Color(0xFF38BDF8), RoundedCornerShape(6.dp))
+                                else Modifier
+                            )
+                            .pointerInput("logo_drag") {
+                                detectDragGestures(
+                                    onDragStart = {
+                                        isLogoDragging = true
+                                        latestOnDragActiveChanged(true)
+                                    },
+                                    onDragEnd = {
+                                        isLogoDragging = false
+                                        latestOnDragActiveChanged(false)
+                                        latestOnUpdateLogoPos(draftLogoX, draftLogoY)
+                                    },
+                                    onDragCancel = {
+                                        isLogoDragging = false
+                                        latestOnDragActiveChanged(false)
+                                        latestOnUpdateLogoPos(draftLogoX, draftLogoY)
+                                    }
+                                ) { change, drag ->
+                                    change.consume()
+                                    draftLogoX = (draftLogoX + drag.x / latestStageW).coerceIn(0.04f, 0.96f)
+                                    draftLogoY = (draftLogoY + drag.y / latestStageH).coerceIn(0.04f, 0.96f)
+                                }
+                            }
+                    ) {
+                        Image(
+                            bitmap = logoBitmap,
+                            contentDescription = "Channel Logo Preview",
+                            alpha = persistedLogo.opacity,
+                            modifier = Modifier.fillMaxSize()
                         )
                     }
                 }

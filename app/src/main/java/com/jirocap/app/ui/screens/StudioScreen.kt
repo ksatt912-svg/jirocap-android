@@ -150,6 +150,9 @@ fun StudioScreen(
     val fontPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) viewModel.importCustomFontUri(uri, forTitle = fontPickerForTitle)
     }
+    val logoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) viewModel.importLogoImageUri(uri)
+    }
 
     val stepLabels = listOf(
         JiroStrings.pick(lang, "၁။ Video", "1. Import"),
@@ -386,6 +389,12 @@ fun StudioScreen(
                         c.copy(titleConfigJson = RenderConfigEntity.encodeTitleConfig(next))
                     }
                 },
+                onUpdateLogoPos = { x, y ->
+                    viewModel.updateActiveRenderConfig { c ->
+                        val next = c.toLogoConfig().copy(posX = x, posY = y)
+                        c.copy(logoConfigJson = RenderConfigEntity.encodeLogoConfig(next))
+                    }
+                },
                 onUpdateSubtitleY = { y ->
                     viewModel.updateActiveRenderConfig { it.copy(subtitlePosY = y) }
                 },
@@ -454,6 +463,7 @@ fun StudioScreen(
                     fontPickerForTitle = forTitle
                     fontPicker.launch("*/*")
                 },
+                onPickLogoImage = { logoPicker.launch("image/*") },
                 onRenderExport = { viewModel.runRender() },
                 isRendering = progress.isRunning
             )

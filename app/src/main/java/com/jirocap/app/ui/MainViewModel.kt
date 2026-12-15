@@ -348,6 +348,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun importLogoImageUri(uri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val dir = File(app.filesDir, "logos").apply { mkdirs() }
+            val dest = File(dir, "logo_${System.currentTimeMillis()}.png")
+            app.contentResolver.openInputStream(uri)?.use { inp -> dest.outputStream().use { out -> inp.copyTo(out) } }
+                ?: error("Cannot read selected logo image")
+            updateActiveRenderConfig { cfg ->
+                val next = cfg.toLogoConfig().copy(
+                    enabled = true,
+                    imagePath = dest.absolutePath
+                )
+                cfg.copy(logoConfigJson = RenderConfigEntity.encodeLogoConfig(next))
+            }
+            _statusBanner.value = "Logo image loaded"
+        }
+    }
+
     fun importVoxCpmReferenceUri(profileId: String, uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {
             val dir = File(app.filesDir, "voxcpm_refs").apply { mkdirs() }

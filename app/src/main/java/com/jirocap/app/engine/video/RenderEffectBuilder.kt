@@ -84,9 +84,14 @@ object RenderEffectBuilder {
                 cornerRadiusPx = renderConfig.frameCornerRadiusPx
             )
         }
+        val hasFrame = frameStyle != FrameStyleMode.NONE
         val titleCfg = renderConfig.toTitleConfig()
         if (titleCfg.enabled && (titleCfg.text.isNotBlank() || titleCfg.showEpisodeTag)) {
-            overlays += TitleBannerOverlay(context, titleCfg)
+            overlays += TitleBannerOverlay(context, titleCfg, hasFrame = hasFrame)
+        }
+        val logoCfg = renderConfig.toLogoConfig()
+        if (logoCfg.enabled && !logoCfg.imagePath.isNullOrBlank()) {
+            overlays += LogoBurnOverlay(logoCfg, hasFrame = hasFrame)
         }
         if (renderConfig.subtitleEnabled && compositionSubtitleCues.isNotEmpty()) {
             overlays += SubtitleBurnOverlay(context, compositionSubtitleCues, renderConfig)

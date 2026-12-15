@@ -262,13 +262,15 @@ data class TitleOverlayConfig(
     val showEpisodeTag: Boolean = false,
     val fontName: String = "Padauk-Bold.ttf",
     val customFontPath: String? = null,
-    val fontSizeSp: Float = 26f,
+    val fontSizeSp: Float = 16f,
     val textColorHex: Long = 0xFFFFFFFFL,
     val strokeColorHex: Long = 0xFF0A1020L,
     val bgColorHex: Long = 0xFF0F172AL,
     val bgOpacity: Float = 0.72f,
     val posX: Float = 0.5f,
     val posY: Float = 0.09f,
+    val maxWidthFraction: Float = 0.72f,
+    val textAlign: String = "center", // left | center | right
     val autoFit: Boolean = true
 ) {
     fun formatEpisodeTag(): String {
@@ -279,6 +281,18 @@ data class TitleOverlayConfig(
             .replace("{total}", totalEpisodes.toString())
     }
 
+    fun sanitized(): TitleOverlayConfig = copy(
+        fontSizeSp = (if (fontSizeSp.isFinite() && fontSizeSp > 1f) fontSizeSp else 16f).coerceIn(10f, 40f),
+        bgOpacity = (if (bgOpacity.isFinite()) bgOpacity else 0.72f).coerceIn(0f, 1f),
+        posX = (if (posX.isFinite()) posX else 0.5f).coerceIn(0.04f, 0.96f),
+        posY = (if (posY.isFinite()) posY else 0.09f).coerceIn(0.04f, 0.96f),
+        maxWidthFraction = (if (maxWidthFraction.isFinite() && maxWidthFraction > 0.1f) maxWidthFraction else 0.72f).coerceIn(0.35f, 0.92f),
+        textAlign = when (textAlign as String?) {
+            "left", "center", "right" -> textAlign
+            else -> "center"
+        }
+    )
+
     companion object {
         private val MYANMAR_DIGITS = charArrayOf('၀', '၁', '၂', '၃', '၄', '၅', '၆', '၇', '၈', '၉')
         fun toMyanmarDigits(number: Int): String =
@@ -286,6 +300,22 @@ data class TitleOverlayConfig(
                 if (ch in '0'..'9') MYANMAR_DIGITS[ch - '0'] else ch
             }.joinToString("")
     }
+}
+
+data class LogoOverlayConfig(
+    val enabled: Boolean = false,
+    val imagePath: String? = null,
+    val sizeFraction: Float = 0.14f,
+    val opacity: Float = 0.94f,
+    val posX: Float = 0.87f,
+    val posY: Float = 0.09f
+) {
+    fun clamped(): LogoOverlayConfig = copy(
+        sizeFraction = (if (sizeFraction.isFinite() && sizeFraction > 0.001f) sizeFraction else 0.14f).coerceIn(0.06f, 0.34f),
+        opacity = (if (opacity.isFinite() && opacity > 0.001f) opacity else 0.94f).coerceIn(0.15f, 1.0f),
+        posX = (if (posX.isFinite()) posX else 0.87f).coerceIn(0.04f, 0.96f),
+        posY = (if (posY.isFinite()) posY else 0.09f).coerceIn(0.04f, 0.96f)
+    )
 }
 
 data class FairUseConfig(
@@ -445,6 +475,7 @@ data class RenderConfigEntity(
     val frameCornerRadiusPx: Int = 22,
     val delogoBoxesJson: String = "[]",
     val titleConfigJson: String = "{}",
+    val logoConfigJson: String = "{}",
     val subtitleEnabled: Boolean = true,
     val subtitleFontName: String = "Padauk-Bold.ttf",
     val subtitleCustomFontPath: String? = null,
@@ -487,6 +518,8 @@ data class RenderConfigEntity(
 
     fun toTitleConfig(): TitleOverlayConfig = decodeTitleConfig(titleConfigJson)
 
+    fun toLogoConfig(): LogoOverlayConfig = decodeLogoConfig(logoConfigJson)
+
     companion object {
         private val gson = Gson()
         private val boxListType = object : TypeToken<List<DelogoBox>>() {}.type
@@ -502,12 +535,20 @@ data class RenderConfigEntity(
             }.getOrDefault(emptyList())
         }
 
-        fun encodeTitleConfig(config: TitleOverlayConfig): String = gson.toJson(config)
+        fun encodeTitleConfig(config: TitleOverlayConfig): String = gson.toJson(config.sanitized())
 
         fun decodeTitleConfig(raw: String?): TitleOverlayConfig {
             if (raw.isNullOrBlank() || raw == "{}") return TitleOverlayConfig()
-            return runCatching { gson.fromJson(raw, TitleOverlayConfig::class.java) ?: TitleOverlayConfig() }
+            return runCatching { (gson.fromJson(raw, TitleOverlayConfig::class.java) ?: TitleOverlayConfig()).sanitized() }
                 .getOrDefault(TitleOverlayConfig())
+        }
+
+        fun encodeLogoConfig(config: LogoOverlayConfig): String = gson.toJson(config.clamped())
+
+        fun decodeLogoConfig(raw: String?): LogoOverlayConfig {
+            if (raw.isNullOrBlank() || raw == "{}") return LogoOverlayConfig()
+            return runCatching { (gson.fromJson(raw, LogoOverlayConfig::class.java) ?: LogoOverlayConfig()).clamped() }
+                .getOrDefault(LogoOverlayConfig())
         }
     }
 }
