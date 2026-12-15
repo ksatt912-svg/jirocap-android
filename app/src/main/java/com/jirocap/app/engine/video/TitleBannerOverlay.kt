@@ -22,6 +22,29 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
+ * Pure JVM-safe math for clamping overlay anchor centers inside frame safe margins.
+ */
+object OverlayPositionMath {
+    fun clampNormalizedCenter(
+        posX: Float,
+        posY: Float,
+        boxW: Int,
+        boxH: Int,
+        frameW: Int,
+        frameH: Int,
+        safeMargin: Float
+    ): Pair<Float, Float> {
+        val halfW = (boxW.toFloat() / frameW.coerceAtLeast(1).toFloat()) * 0.5f
+        val halfH = (boxH.toFloat() / frameH.coerceAtLeast(1).toFloat()) * 0.5f
+        val minX = (safeMargin + halfW).coerceIn(0.02f, 0.50f)
+        val maxX = (1f - safeMargin - halfW).coerceAtLeast(minX)
+        val minY = (safeMargin + halfH).coerceIn(0.02f, 0.50f)
+        val maxY = (1f - safeMargin - halfH).coerceAtLeast(minY)
+        return posX.coerceIn(minX, maxX) to posY.coerceIn(minY, maxY)
+    }
+}
+
+/**
  * Renders JiroCap Title + optional Episode Badge ({mm}, {n}, {total}) at final output resolution
  * with Myanmar font shaping, multi-line wrapping, custom .ttf/.otf support, and safe-edge clamping.
  */
@@ -149,7 +172,7 @@ class TitleBannerOverlay(
         fillLayout.draw(canvas)
         canvas.restore()
 
-        val (clampedX, clampedY) = clampNormalizedCenter(
+        val (clampedX, clampedY) = OverlayPositionMath.clampNormalizedCenter(
             posX = safeCfg.posX,
             posY = safeCfg.posY,
             boxW = boxW,
@@ -183,24 +206,6 @@ class TitleBannerOverlay(
         .build()
 
     companion object {
-        fun clampNormalizedCenter(
-            posX: Float,
-            posY: Float,
-            boxW: Int,
-            boxH: Int,
-            frameW: Int,
-            frameH: Int,
-            safeMargin: Float
-        ): Pair<Float, Float> {
-            val halfW = (boxW.toFloat() / frameW.coerceAtLeast(1).toFloat()) * 0.5f
-            val halfH = (boxH.toFloat() / frameH.coerceAtLeast(1).toFloat()) * 0.5f
-            val minX = (safeMargin + halfW).coerceIn(0.02f, 0.50f)
-            val maxX = (1f - safeMargin - halfW).coerceAtLeast(minX)
-            val minY = (safeMargin + halfH).coerceIn(0.02f, 0.50f)
-            val maxY = (1f - safeMargin - halfH).coerceAtLeast(minY)
-            return posX.coerceIn(minX, maxX) to posY.coerceIn(minY, maxY)
-        }
-
         fun resolveTypeface(context: Context, assetFontName: String, customFontPath: String?): Typeface {
             if (!customFontPath.isNullOrBlank()) {
                 val f = File(customFontPath)

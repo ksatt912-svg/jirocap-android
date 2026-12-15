@@ -71,7 +71,7 @@ class LogoBurnOverlay(
         canvas.drawBitmap(decoded, null, Rect(0, 0, outW, outH), paint)
         decoded.recycle()
 
-        val (clampedX, clampedY) = TitleBannerOverlay.clampNormalizedCenter(
+        val (clampedX, clampedY) = OverlayPositionMath.clampNormalizedCenter(
             posX = safeCfg.posX,
             posY = safeCfg.posY,
             boxW = outW,

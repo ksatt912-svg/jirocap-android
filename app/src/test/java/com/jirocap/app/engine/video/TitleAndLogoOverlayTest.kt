@@ -68,7 +68,7 @@ class TitleAndLogoOverlayTest {
     @Test
     fun clampNormalizedCenterKeepsOverlayInsideSafeFrameMargins() {
         // 400x100 box inside 1080x1920 frame with 5.5% frame margin
-        val (xTopLeft, yTopLeft) = TitleBannerOverlay.clampNormalizedCenter(
+        val (xTopLeft, yTopLeft) = OverlayPositionMath.clampNormalizedCenter(
             posX = 0.0f,
             posY = 0.0f,
             boxW = 400,
@@ -82,7 +82,7 @@ class TitleAndLogoOverlayTest {
         assertTrue("Left edge $leftEdge must stay >= 0.055", leftEdge >= 0.0549f)
         assertTrue("Top edge $topEdge must stay >= 0.055", topEdge >= 0.0549f)
 
-        val (xBotRight, yBotRight) = TitleBannerOverlay.clampNormalizedCenter(
+        val (xBotRight, yBotRight) = OverlayPositionMath.clampNormalizedCenter(
             posX = 1.0f,
             posY = 1.0f,
             boxW = 400,
