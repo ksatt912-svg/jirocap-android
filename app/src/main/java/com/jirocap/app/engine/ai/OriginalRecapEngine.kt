@@ -78,7 +78,7 @@ object OriginalRecapEngine {
     }
 
     /**
-     * Slices full-movie reference SRT cues overlapping a 55s clip window [clipStartMs..clipEndMs]
+     * Slices full-movie reference SRT cues overlapping a 55s clip window (`clipStartMs..clipEndMs`)
      * into clip-relative timestamped lines (0.0s..clipDurSec), so Auto 10-Min Parts (Part 1, Part 2, ...)
      * automatically receive only the exact dialogue cues for each clip.
      */
