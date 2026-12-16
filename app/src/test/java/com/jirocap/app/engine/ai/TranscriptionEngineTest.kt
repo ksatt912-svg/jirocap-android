@@ -85,4 +85,55 @@ class TranscriptionEngineTest {
         assertEquals(11_000L, segs[1].startMs)
         assertEquals("Please save me!", segs[1].originalText)
     }
+
+    @Test
+    fun parsesTopLevelArrayAndBareMultiObjectTranscriptsWithoutMalformedJsonCrash() {
+        val topLevelArray = """
+            ```json
+            [{"start":0.0,"end":3.2,"text":"Wait, who is out there?"},{"start":3.5,"end":6.0,"text":"Open the door!"}]
+            ```
+            Note: {extra braces in prose should not break parsing}.
+        """.trimIndent()
+        val arraySegs = TranscriptionEngine.parseTranscriptSegmentsJson(topLevelArray, "p1", offsetMs = 60_000L)
+        assertEquals(2, arraySegs.size)
+        assertEquals(60_000L, arraySegs[0].startMs)
+        assertEquals("Wait, who is out there?", arraySegs[0].originalText)
+        assertEquals(63_500L, arraySegs[1].startMs)
+        assertEquals("Open the door!", arraySegs[1].originalText)
+
+        // Exact column-93 path-$ failure shape when outer brackets were missing/stripped
+        val bareObjects = """{"start":0.0,"end":3.2,"text":"First line of dialogue in part one is long enough to hit col 93"},{"start":3.5,"end":5.8,"text":"Second line"}"""
+        val bareSegs = TranscriptionEngine.parseTranscriptSegmentsJson(bareObjects, "p1")
+        assertEquals(2, bareSegs.size)
+        assertEquals("Second line", bareSegs[1].originalText)
+    }
+
+    @Test
+    fun parsesLenientAndTruncatedTranscriptAndTranslationJson() {
+        val malformed = """
+            {
+              segments: [
+                {'start': 0.5, 'end': 2.5, 'text': 'Hello "friend"'},
+                {"start": 3.0, "end": 5.0, "text": "Line with
+            newline",},
+              ],
+            }
+        """.trimIndent()
+        val segs = TranscriptionEngine.parseTranscriptSegmentsJson(malformed, "p1")
+        assertEquals(2, segs.size)
+        assertEquals(500L, segs[0].startMs)
+        assertTrue(segs[0].originalText.contains("friend"))
+        assertTrue(segs[1].originalText.contains("newline"))
+
+        val truncated = """{"segments":[{"start":1.0,"end":2.5,"text":"Completed line"},{"start":3.0,"end":4.0,"text":"Cut off mid"""
+        val recovered = TranscriptionEngine.parseTranscriptSegmentsJson(truncated, "p1")
+        assertEquals(1, recovered.size)
+        assertEquals("Completed line", recovered[0].originalText)
+
+        val topLevelItems = """[{"id":0,"text":"မင်္ဂလာပါ"},{"id":1,"text":"နေကောင်းလား",}]"""
+        val map = LlmTranslationEngine.parseIdTextItemsJson(topLevelItems)
+        assertEquals(2, map.size)
+        assertEquals("မင်္ဂလာပါ", map[0])
+        assertEquals("နေကောင်းလား", map[1])
+    }
 }

@@ -2,8 +2,11 @@ package com.jirocap.app.engine.ai
 
 import com.google.gson.Gson
 import com.google.gson.JsonArray
+import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.google.gson.Strictness
+import com.google.gson.stream.JsonReader
 import com.jirocap.app.data.local.LlmProviderType
 import com.jirocap.app.data.settings.AppSettings
 import com.jirocap.app.util.DiagnosticsLogger
@@ -14,6 +17,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.StringReader
 
 data class InlineMediaPart(
     val mimeType: String,
@@ -191,8 +195,8 @@ object LlmTranslationEngine {
             if (!resp.isSuccessful) {
                 throw IllegalStateException("HTTP ${resp.code}: ${body.take(260)}")
             }
-            val root = JsonParser.parseString(body).takeIf { it.isJsonObject }?.asJsonObject
-                ?: throw IllegalStateException("Gemini returned non-object JSON")
+            val root = parseJsonLenient(body)?.takeIf { it.isJsonObject }?.asJsonObject
+                ?: throw IllegalStateException("Gemini returned invalid or non-object JSON: ${body.take(180)}")
             val candidates = root.get("candidates")?.takeIf { it.isJsonArray }?.asJsonArray
                 ?: throw IllegalStateException("Gemini candidates empty")
             val firstCand = candidates.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
@@ -236,8 +240,8 @@ object LlmTranslationEngine {
             if (!resp.isSuccessful) {
                 throw IllegalStateException("HTTP ${resp.code}: ${body.take(260)}")
             }
-            val root = JsonParser.parseString(body).takeIf { it.isJsonObject }?.asJsonObject
-                ?: throw IllegalStateException("LLM returned non-object JSON")
+            val root = parseJsonLenient(body)?.takeIf { it.isJsonObject }?.asJsonObject
+                ?: throw IllegalStateException("LLM returned invalid or non-object JSON: ${body.take(180)}")
             val choices = root.get("choices")?.takeIf { it.isJsonArray }?.asJsonArray
                 ?: throw IllegalStateException("LLM choices missing")
             val first = choices.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
@@ -249,32 +253,228 @@ object LlmTranslationEngine {
 
     fun parseIdTextItemsJson(rawJson: String): Map<Int, String> {
         val cleaned = extractJsonBlock(rawJson)
-        val rootEl = runCatching { JsonParser.parseString(cleaned) }.getOrNull() ?: return emptyMap()
-        if (!rootEl.isJsonObject) return emptyMap()
-        val arr = rootEl.asJsonObject.get("items")?.takeIf { it.isJsonArray }?.asJsonArray ?: return emptyMap()
+        val rootEl = parseJsonLenient(cleaned)
         val out = LinkedHashMap<Int, String>()
-        for (el in arr) {
-            if (!el.isJsonObject) continue
-            val o = el.asJsonObject
-            val id = o.get("id")?.takeIf { it.isJsonPrimitive }?.asString?.trim()?.toIntOrNull() ?: continue
-            val text = o.get("text")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
-            out[id] = text
+
+        fun collectFromArray(arr: JsonArray) {
+            for (el in arr) {
+                if (!el.isJsonObject) continue
+                val o = el.asJsonObject
+                val id = o.get("id")?.takeIf { it.isJsonPrimitive }?.asString?.trim()?.toIntOrNull() ?: continue
+                val text = o.get("text")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
+                out[id] = text
+            }
+        }
+
+        when {
+            rootEl != null && rootEl.isJsonObject -> {
+                val arr = rootEl.asJsonObject.get("items")?.takeIf { it.isJsonArray }?.asJsonArray
+                if (arr != null) collectFromArray(arr)
+            }
+            rootEl != null && rootEl.isJsonArray -> collectFromArray(rootEl.asJsonArray)
+        }
+        if (out.isEmpty() && cleaned.startsWith("{")) {
+            val wrapped = parseJsonLenient("[$cleaned]")
+            if (wrapped != null && wrapped.isJsonArray) {
+                collectFromArray(wrapped.asJsonArray)
+            }
+        }
+        if (out.isEmpty()) {
+            for (objStr in extractObjectCandidates(cleaned)) {
+                val obj = parseJsonLenient(objStr)?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                val id = obj.get("id")?.takeIf { it.isJsonPrimitive }?.asString?.trim()?.toIntOrNull() ?: continue
+                val text = obj.get("text")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
+                out[id] = text
+            }
         }
         return out
     }
 
-    fun extractJsonBlock(raw: String): String {
+    fun parseJsonLenient(raw: String): JsonElement? {
         val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        fun tryParse(text: String): JsonElement? = runCatching {
+            val reader = JsonReader(StringReader(text)).apply {
+                strictness = Strictness.LENIENT
+            }
+            JsonParser.parseReader(reader)
+        }.getOrNull()
+
+        return tryParse(trimmed) ?: tryParse(sanitizeJsonForGson(trimmed))
+    }
+
+    internal fun sanitizeJsonForGson(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        var inString = false
+        var escaped = false
+        var i = 0
+        while (i < raw.length) {
+            val c = raw[i]
+            if (escaped) {
+                sb.append(c)
+                escaped = false
+                i++
+                continue
+            }
+            if (inString) {
+                when (c) {
+                    '\\' -> {
+                        sb.append(c)
+                        escaped = true
+                    }
+                    '"' -> {
+                        sb.append(c)
+                        inString = false
+                    }
+                    '\n' -> sb.append("\\n")
+                    '\r' -> sb.append("\\r")
+                    '\t' -> sb.append("\\t")
+                    else -> if (c.code < 0x20) sb.append(' ') else sb.append(c)
+                }
+                i++
+                continue
+            }
+            if (c == '"') {
+                inString = true
+                sb.append(c)
+                i++
+                continue
+            }
+            if (c == ',') {
+                var j = i + 1
+                while (j < raw.length && raw[j].isWhitespace()) j++
+                if (j < raw.length && (raw[j] == ']' || raw[j] == '}')) {
+                    i++
+                    continue
+                }
+            }
+            sb.append(c)
+            i++
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Scans potentially truncated/malformed JSON text for balanced `{...}` leaf/item objects.
+     * Useful when an LLM response is cut off mid-array or has a syntax error in one later item.
+     */
+    internal fun extractObjectCandidates(text: String): List<String> {
+        val results = mutableListOf<String>()
+        var i = 0
+        while (i < text.length) {
+            if (text[i] != '{') {
+                i++
+                continue
+            }
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var j = i
+            var closed = false
+            while (j < text.length) {
+                val c = text[j]
+                if (escaped) {
+                    escaped = false
+                    j++
+                    continue
+                }
+                if (inString) {
+                    when (c) {
+                        '\\' -> escaped = true
+                        '"' -> inString = false
+                    }
+                    j++
+                    continue
+                }
+                when (c) {
+                    '"' -> inString = true
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) {
+                            val slice = text.substring(i, j + 1)
+                            // Skip outer wrapper objects like {"segments":[...]} or {"items":[...]} and descend into their items
+                            val isWrapper = Regex("""^\{\s*["']?(?:segments|items)["']?\s*:""").containsMatchIn(slice)
+                            if (!isWrapper) {
+                                results += slice
+                                i = j + 1
+                            } else {
+                                i++
+                            }
+                            closed = true
+                            break
+                        }
+                    }
+                }
+                j++
+            }
+            if (!closed) {
+                i++
+            }
+        }
+        return results
+    }
+
+    fun extractJsonBlock(raw: String): String {
+        val fenced = Regex("""```(?:json)?\s*([\s\S]*?)\s*```""", RegexOption.IGNORE_CASE)
+            .find(raw)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.trim()
+        val candidate = (fenced ?: raw).trim()
             .removePrefix("```json")
             .removePrefix("```")
             .removeSuffix("```")
             .trim()
-        val start = trimmed.indexOf('{')
-        val end = trimmed.lastIndexOf('}')
-        if (start >= 0 && end > start) return trimmed.substring(start, end + 1)
-        val arrStart = trimmed.indexOf('[')
-        val arrEnd = trimmed.lastIndexOf(']')
-        if (arrStart >= 0 && arrEnd > arrStart) return trimmed.substring(arrStart, arrEnd + 1)
-        return trimmed
+
+        val objStart = candidate.indexOf('{')
+        val arrStart = candidate.indexOf('[')
+        val start = when {
+            objStart >= 0 && arrStart >= 0 -> minOf(objStart, arrStart)
+            objStart >= 0 -> objStart
+            arrStart >= 0 -> arrStart
+            else -> return candidate
+        }
+
+        val openChar = candidate[start]
+        val closeChar = if (openChar == '{') '}' else ']'
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in start until candidate.length) {
+            val c = candidate[i]
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (inString) {
+                when (c) {
+                    '\\' -> escaped = true
+                    '"' -> inString = false
+                }
+                continue
+            }
+            when (c) {
+                '"' -> inString = true
+                openChar -> depth++
+                closeChar -> {
+                    depth--
+                    if (depth == 0) {
+                        val firstBlock = candidate.substring(start, i + 1)
+                        if (openChar == '{') {
+                            val tail = candidate.substring(i + 1).trimStart()
+                            if (tail.startsWith(",")) {
+                                val lastBrace = candidate.lastIndexOf('}')
+                                if (lastBrace > i) {
+                                    return "[" + candidate.substring(start, lastBrace + 1) + "]"
+                                }
+                            }
+                        }
+                        return firstBlock
+                    }
+                }
+            }
+        }
+        return candidate.substring(start)
     }
 }

@@ -161,7 +161,7 @@ object OriginalRecapEngine {
 
     fun parseStage1ClipJson(rawJson: String, clipStartMs: Long, projectId: String): Stage1ClipResult {
         val cleaned = LlmTranslationEngine.extractJsonBlock(rawJson)
-        val rootEl = runCatching { JsonParser.parseString(cleaned) }.getOrNull()
+        val rootEl = LlmTranslationEngine.parseJsonLenient(cleaned)
         val root = rootEl?.takeIf { it.isJsonObject }?.asJsonObject ?: return Stage1ClipResult(emptyList(), emptyList())
         val beats = mutableListOf<SegmentEntity>()
         val beatsArr = root.get("beats")?.takeIf { it.isJsonArray }?.asJsonArray
@@ -243,7 +243,7 @@ object OriginalRecapEngine {
 
     fun parseStage2CastingJson(rawJson: String): Stage2CastingResult {
         val cleaned = LlmTranslationEngine.extractJsonBlock(rawJson)
-        val rootEl = runCatching { JsonParser.parseString(cleaned) }.getOrNull()
+        val rootEl = LlmTranslationEngine.parseJsonLenient(cleaned)
         val root = rootEl?.takeIf { it.isJsonObject }?.asJsonObject ?: return Stage2CastingResult(emptyList(), emptyMap())
         val cast = mutableListOf<CastCharacter>()
         root.get("cast")?.takeIf { it.isJsonArray }?.asJsonArray?.forEach { el ->
@@ -342,7 +342,7 @@ object OriginalRecapEngine {
 
     fun parseStage3ScoresJson(rawJson: String): Map<String, Int> {
         val cleaned = LlmTranslationEngine.extractJsonBlock(rawJson)
-        val rootEl = runCatching { JsonParser.parseString(cleaned) }.getOrNull() ?: return emptyMap()
+        val rootEl = LlmTranslationEngine.parseJsonLenient(cleaned) ?: return emptyMap()
         if (!rootEl.isJsonObject) return emptyMap()
         val scoresObj = rootEl.asJsonObject.get("scores")?.takeIf { it.isJsonObject }?.asJsonObject ?: return emptyMap()
         val out = LinkedHashMap<String, Int>()
@@ -458,7 +458,7 @@ object OriginalRecapEngine {
 
     fun parseStage4BatchJson(rawJson: String): Stage4BatchResult {
         val cleaned = LlmTranslationEngine.extractJsonBlock(rawJson)
-        val rootEl = runCatching { JsonParser.parseString(cleaned) }.getOrNull()
+        val rootEl = LlmTranslationEngine.parseJsonLenient(cleaned)
         val root = rootEl?.takeIf { it.isJsonObject }?.asJsonObject
             ?: return Stage4BatchResult(emptyMap(), ContinuityState())
         val units = LinkedHashMap<String, String>()

@@ -1,7 +1,6 @@
 package com.jirocap.app.engine.ai
 
 import android.util.Base64
-import com.google.gson.JsonParser
 import com.jirocap.app.data.local.CastCharacter
 import com.jirocap.app.data.local.SegmentEntity
 import com.jirocap.app.data.local.VoiceProfileEntity
@@ -80,7 +79,7 @@ object DubbingStudioEngine {
 
     fun parseDiarizationJson(rawJson: String): Pair<List<CastCharacter>, Map<Int, DiarizedSpeakerLine>> {
         val cleaned = LlmTranslationEngine.extractJsonBlock(rawJson)
-        val rootEl = runCatching { JsonParser.parseString(cleaned) }.getOrNull()
+        val rootEl = LlmTranslationEngine.parseJsonLenient(cleaned)
         val root = rootEl?.takeIf { it.isJsonObject }?.asJsonObject ?: return emptyList<CastCharacter>() to emptyMap()
         val lineMap = LinkedHashMap<Int, DiarizedSpeakerLine>()
         val speakerGenders = LinkedHashMap<String, String>()
