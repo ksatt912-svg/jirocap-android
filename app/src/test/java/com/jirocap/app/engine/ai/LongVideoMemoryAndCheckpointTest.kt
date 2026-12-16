@@ -42,7 +42,7 @@ class LongVideoMemoryAndCheckpointTest {
         val segs = listOf(
             SegmentEntity(projectId = "p1", orderIndex = 0, startMs = 5_000L, endMs = 8_000L, originalText = "Hello"),
             SegmentEntity(projectId = "p1", orderIndex = 1, startMs = 120_000L, endMs = 124_000L, originalText = "Wait!"),
-            SegmentEntity(projectId = "p1", orderIndex = 2, startMs = 212_000L, endMs = 215_000L, originalText = "Run!")
+            SegmentEntity(projectId = "p1", orderIndex = 2, startMs = 216_000L, endMs = 219_000L, originalText = "Run!")
         )
 
         val callCount = AtomicInteger(0)

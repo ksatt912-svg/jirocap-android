@@ -81,6 +81,12 @@ class PipelineCheckpointStoreTest {
         val reconciled = PipelineCheckpointStore.reconcileCompletedParts(dir, partsDir)
         assertEquals(setOf(0), reconciled.completedParts.keys)
         assertTrue(PipelineCheckpointStore.isPartOutputVerified(reconciled.completedParts[0], part1))
-        assertFalse(PipelineCheckpointStore.isPartOutputVerified(reconciled.completedParts[1], part2))
+        assertNull(reconciled.completedParts[1])
+        assertFalse(
+            PipelineCheckpointStore.isPartOutputVerified(
+                CompletedPartRecord(1, part2.absolutePath, 150_000L, 600_000L, 1L),
+                part2
+            )
+        )
     }
 }
