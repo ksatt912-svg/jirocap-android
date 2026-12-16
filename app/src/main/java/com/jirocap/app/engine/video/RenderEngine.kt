@@ -24,6 +24,7 @@ import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import com.jirocap.app.data.local.DubAudioMixMode
+import com.jirocap.app.data.local.ExportResolution
 import com.jirocap.app.data.local.ProjectEntity
 import com.jirocap.app.data.local.RenderConfigEntity
 import com.jirocap.app.data.local.SegmentEntity
@@ -40,17 +41,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import kotlin.math.min
+import kotlin.math.roundToLong
 
 /**
  * Hardware-accelerated Media3 Transformer Render Engine for JiroCap.
- * Orchestrates Fair Use / Smart Sync / Dubbing timeline + GPU Delogo/Crop/Frame/Title/Subtitles +
- * master -18 LUFS audio track, with automatic lossless chunked export (Mp4LosslessMerger) for long movies.
+ * Orchestrates Fair Use / Smart Sync / part-scoped Dubbing timeline + GPU Delogo/Crop/Frame/Title/Subtitles +
+ * master -18 LUFS audio track, with homogeneous portrait encoding and lossless chunked export.
  */
 @OptIn(UnstableApi::class)
 object RenderEngine {
 
-    private const val MAX_CLIPS_PER_CHUNK = 100
-    private const val MAX_CHUNK_DURATION_MS = 600_000L // 10 minutes per chunk
+    internal const val MAX_CLIPS_PER_CHUNK = 100
+    internal const val MAX_CHUNK_DURATION_MS = 600_000L // 10 minutes per chunk
 
     suspend fun renderProject(
         context: Context,
@@ -59,6 +62,9 @@ object RenderEngine {
         renderConfig: RenderConfigEntity,
         workDir: File,
         outputMp4: File,
+        partRangeMs: Pair<Long, Long>? = null,
+        preferredPortraitEncoding: Boolean? = null,
+        onPortraitEncodingResolved: ((Boolean) -> Unit)? = null,
         onProgress: (String, Int) -> Unit
     ): File = withContext(Dispatchers.IO) {
         workDir.mkdirs()
@@ -77,7 +83,8 @@ object RenderEngine {
             segments = segments,
             fairUse = renderConfig.toFairUseConfig(),
             freezeSpotsMs = freezeSpots,
-            sourceDurationMs = project.sourceDurationMs
+            sourceDurationMs = project.sourceDurationMs,
+            partRangeMs = partRangeMs
         )
 
         val isDubbing = project.mode() == WorkflowMode.DUBBING
@@ -92,6 +99,8 @@ object RenderEngine {
                     inputFile = File(project.sourceVideoPath),
                     outputWav = f,
                     targetSampleRate = NarrationTrackBuilder.SAMPLE_RATE,
+                    startMs = partRangeMs?.first ?: 0L,
+                    endMs = partRangeMs?.second ?: Long.MAX_VALUE,
                     attenuateVocals = attenuateVocals
                 )
             }.getOrNull()
@@ -128,11 +137,11 @@ object RenderEngine {
             displaySrcW = displayW,
             displaySrcH = displayH,
             aspectRatio = renderConfig.toCropConfig().aspectRatio,
-            resolution = com.jirocap.app.data.local.ExportResolution.fromId(renderConfig.exportResolutionId)
+            resolution = ExportResolution.fromId(renderConfig.exportResolutionId)
         )
         DiagnosticsLogger.info(
             "Render",
-            "Source: coded=${sourceMeta.rawWidth}x${sourceMeta.rawHeight} rot=${sourceMeta.rotationDegrees}° -> display=${displayW}x${displayH} (portraitTarget=$isPortraitTarget)"
+            "Source: coded=${sourceMeta.rawWidth}x${sourceMeta.rawHeight} rot=${sourceMeta.rotationDegrees}° -> display=${displayW}x${displayH} (portraitTarget=$isPortraitTarget, partRange=$partRangeMs)"
         )
 
         val chunks = partitionClipsIntoChunks(plan.clips)
@@ -142,8 +151,8 @@ object RenderEngine {
         } else null
 
         val chunkMp4s = mutableListOf<File>()
+        var usePortraitEncoding = preferredPortraitEncoding ?: true
         try {
-            var usePortraitEncoding = true
             if (chunks.size == 1) {
                 fun makeSingleComposition(): Composition = buildChunkComposition(
                     context = context,
@@ -175,6 +184,7 @@ object RenderEngine {
                         )
                         runCatching { outputMp4.delete() }
                         usePortraitEncoding = false
+                        onPortraitEncodingResolved?.invoke(false)
                         runTransformerComposition(
                             context = context,
                             composition = makeSingleComposition(),
@@ -189,7 +199,9 @@ object RenderEngine {
                 }
             } else {
                 DiagnosticsLogger.log("Render", "Chunked lossless export: ${chunks.size} chunks (${plan.clips.size} clips)")
-                for ((cIdx, chunkClips) in chunks.withIndex()) {
+                var cIdx = 0
+                while (cIdx < chunks.size) {
+                    val chunkClips = chunks[cIdx]
                     val chunkStartMs = chunkClips.first().outStartMs
                     val chunkEndMs = chunkClips.last().outEndMs
                     val chunkWav = File(workDir, "chunk_${cIdx}_audio.wav")
@@ -219,33 +231,31 @@ object RenderEngine {
                             val overall = 30 + (((cIdx * 100 + pct) * 62) / (chunks.size * 100))
                             onProgress("Rendering chunk ${cIdx + 1}/${chunks.size} ($pct%)...", overall)
                         }
+                        chunkMp4s += chunkMp4
+                        runCatching { chunkWav.delete() }
+                        cIdx++
                     } catch (e: ExportException) {
-                        if (cIdx == 0 && isPortraitTarget && usePortraitEncoding && VideoOrientationUtils.isEncoderCompatibilityError(e.errorCode)) {
+                        runCatching { chunkWav.delete() }
+                        if (isPortraitTarget && usePortraitEncoding && VideoOrientationUtils.isEncoderCompatibilityError(e.errorCode)) {
                             DiagnosticsLogger.warn(
                                 "Render",
-                                "Hardware encoder rejected native portrait on chunk 1 (${e.errorCodeName}); switching all chunks to metadata rotation fallback"
+                                "Hardware encoder rejected native portrait on chunk ${cIdx + 1} (${e.errorCodeName}); restarting all chunks uniformly with metadata rotation fallback"
                             )
                             runCatching { chunkMp4.delete() }
+                            chunkMp4s.forEach { runCatching { it.delete() } }
+                            chunkMp4s.clear()
                             usePortraitEncoding = false
-                            runTransformerComposition(
-                                context = context,
-                                composition = makeChunkComposition(),
-                                outputFile = chunkMp4,
-                                portraitEncodingEnabled = false
-                            ) { pct ->
-                                val overall = 30 + (((cIdx * 100 + pct) * 62) / (chunks.size * 100))
-                                onProgress("Rendering chunk ${cIdx + 1}/${chunks.size} ($pct%)...", overall)
-                            }
+                            onPortraitEncodingResolved?.invoke(false)
+                            cIdx = 0
                         } else {
                             throw e
                         }
                     }
-                    chunkMp4s += chunkMp4
-                    runCatching { chunkWav.delete() }
                 }
                 onProgress("Merging MP4 chunks losslessly...", 94)
                 Mp4LosslessMerger.mergeChunks(chunkMp4s, outputMp4)
             }
+            onPortraitEncodingResolved?.invoke(usePortraitEncoding)
         } finally {
             runCatching { retriever?.release() }
             chunkMp4s.forEach { runCatching { it.delete() } }
@@ -262,11 +272,41 @@ object RenderEngine {
 
     internal fun partitionClipsIntoChunks(clips: List<PlannedVideoClip>): List<List<PlannedVideoClip>> {
         if (clips.isEmpty()) return emptyList()
+        // Split any single oversized MOVE clip (> MAX_CHUNK_DURATION_MS) so full-movie renders chunk cleanly
+        val normalized = mutableListOf<PlannedVideoClip>()
+        for (clip in clips) {
+            val outDur = (clip.outEndMs - clip.outStartMs).coerceAtLeast(1L)
+            if (clip.kind == PlannedClipKind.MOVE && outDur > MAX_CHUNK_DURATION_MS) {
+                val srcDur = (clip.srcEndMs - clip.srcStartMs).coerceAtLeast(1L)
+                var curOut = clip.outStartMs
+                while (curOut < clip.outEndMs) {
+                    val nextOut = min(clip.outEndMs, curOut + MAX_CHUNK_DURATION_MS)
+                    val fracStart = (curOut - clip.outStartMs).toDouble() / outDur.toDouble()
+                    val fracEnd = (nextOut - clip.outStartMs).toDouble() / outDur.toDouble()
+                    val subSrcStart = clip.srcStartMs + (srcDur * fracStart).roundToLong()
+                    val subSrcEnd = if (nextOut >= clip.outEndMs) {
+                        clip.srcEndMs
+                    } else {
+                        (clip.srcStartMs + (srcDur * fracEnd).roundToLong()).coerceIn(subSrcStart + 100L, clip.srcEndMs)
+                    }
+                    normalized += clip.copy(
+                        srcStartMs = subSrcStart,
+                        srcEndMs = subSrcEnd,
+                        outStartMs = curOut,
+                        outEndMs = nextOut
+                    )
+                    curOut = nextOut
+                }
+            } else {
+                normalized += clip
+            }
+        }
+
         val result = mutableListOf<List<PlannedVideoClip>>()
         var current = mutableListOf<PlannedVideoClip>()
-        var chunkStartMs = clips.first().outStartMs
+        var chunkStartMs = normalized.first().outStartMs
 
-        for (clip in clips) {
+        for (clip in normalized) {
             val wouldExceedDur = current.isNotEmpty() && (clip.outEndMs - chunkStartMs > MAX_CHUNK_DURATION_MS)
             val wouldExceedCount = current.size >= MAX_CLIPS_PER_CHUNK
             if (wouldExceedDur || wouldExceedCount) {

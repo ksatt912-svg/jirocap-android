@@ -5,7 +5,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Unlimited-key round-robin rotator with per-(key, model) rate-limit cooldowns,
- * short 503 overload cooldowns, and global invalid-key quarantine.
+ * short 503 overload cooldowns, scoped 403 cooldowns, and global invalid-key quarantine.
  */
 object ApiKeyRotator {
     private val cursor = AtomicInteger(0)
@@ -20,6 +20,26 @@ object ApiKeyRotator {
         val modelUntil = if (model.isNotBlank()) modelCooldownUntilMs[pairKey(cleanKey, model)] ?: 0L else 0L
         return maxOf(globalUntil, modelUntil)
     }
+
+    fun earliestWaitMs(
+        keys: List<String>,
+        model: String = "",
+        excludeKeys: Set<String> = emptySet(),
+        nowMs: Long = System.currentTimeMillis()
+    ): Long {
+        val clean = keys.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (clean.isEmpty()) return 0L
+        val eligible = clean.filterNot { it in excludeKeys }.ifEmpty { clean }
+        val minUntil = eligible.minOf { effectiveCooldownUntil(it, model) }
+        return (minUntil - nowMs).coerceAtLeast(0L)
+    }
+
+    fun hasReadyKey(
+        keys: List<String>,
+        model: String = "",
+        excludeKeys: Set<String> = emptySet(),
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean = earliestWaitMs(keys, model, excludeKeys, nowMs) == 0L
 
     fun pickNextKey(
         keys: List<String>,
@@ -59,6 +79,19 @@ object ApiKeyRotator {
         key: String,
         model: String = "",
         cooldownMs: Long = 15_000L,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        markRateLimited(key = key, model = model, cooldownMs = cooldownMs, nowMs = nowMs)
+    }
+
+    /**
+     * Marks HTTP 403 separately from 401/API_KEY_INVALID so regional/VPN/model blocks
+     * cool down briefly without banning the key globally for 1 hour across all models.
+     */
+    fun markForbidden(
+        key: String,
+        model: String = "",
+        cooldownMs: Long = 300_000L,
         nowMs: Long = System.currentTimeMillis()
     ) {
         markRateLimited(key = key, model = model, cooldownMs = cooldownMs, nowMs = nowMs)

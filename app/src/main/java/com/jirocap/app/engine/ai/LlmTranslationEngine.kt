@@ -10,6 +10,7 @@ import com.google.gson.stream.JsonReader
 import com.jirocap.app.data.local.LlmProviderType
 import com.jirocap.app.data.settings.AppSettings
 import com.jirocap.app.util.DiagnosticsLogger
+import com.jirocap.app.util.TaskPauseController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -28,49 +29,121 @@ object LlmTranslationEngine {
     private val gson = Gson()
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
+    private fun executeOkHttp(request: Request, preferHttp11: Boolean): Pair<Int, String> {
+        val client = HttpClientProvider.clientForAttempt(preferHttp11 = preferHttp11, longRunningCall = false)
+        client.newCall(request).execute().use { resp ->
+            return resp.code to resp.body?.string().orEmpty()
+        }
+    }
+
     suspend fun generateText(
         prompt: String,
         settings: AppSettings,
         mediaParts: List<InlineMediaPart> = emptyList(),
         requireGemini: Boolean = false
     ): String = withContext(Dispatchers.IO) {
+        generateTextInternal(
+            prompt = prompt,
+            settings = settings,
+            mediaParts = mediaParts,
+            requireGemini = requireGemini
+        )
+    }
+
+    internal suspend fun generateTextInternal(
+        prompt: String,
+        settings: AppSettings,
+        mediaParts: List<InlineMediaPart> = emptyList(),
+        requireGemini: Boolean = false,
+        httpExecutor: suspend (Request, Boolean) -> Pair<Int, String> = ::executeOkHttp,
+        delayFn: suspend (Long) -> Unit = { delay(it) },
+        nowMsFn: () -> Long = { System.currentTimeMillis() }
+    ): String {
         val provider = if (requireGemini || mediaParts.isNotEmpty()) {
             LlmProviderType.GEMINI
         } else {
             LlmProviderType.fromId(settings.preferredLlmProvider)
         }
-        when (provider) {
-            LlmProviderType.GEMINI -> callGeminiWithRotation(prompt, settings, mediaParts)
-            LlmProviderType.DEEPSEEK -> callOpenAiCompatible(
-                endpoint = "https://api.deepseek.com/chat/completions",
-                apiKey = settings.deepSeekApiKey,
-                model = "deepseek-chat",
-                prompt = prompt
+        if (provider == LlmProviderType.GEMINI) {
+            return callGeminiWithRotation(
+                prompt = prompt,
+                settings = settings,
+                mediaParts = mediaParts,
+                httpExecutor = httpExecutor,
+                delayFn = delayFn,
+                nowMsFn = nowMsFn
             )
-            LlmProviderType.OPENROUTER -> callOpenAiCompatible(
-                endpoint = "https://openrouter.ai/api/v1/chat/completions",
-                apiKey = settings.openRouterApiKey,
-                model = settings.openRouterModel.ifBlank { "google/gemini-2.5-flash" },
-                prompt = prompt
+        }
+
+        val (endpoint, apiKey, model) = when (provider) {
+            LlmProviderType.DEEPSEEK -> Triple(
+                "https://api.deepseek.com/chat/completions",
+                settings.deepSeekApiKey,
+                "deepseek-chat"
             )
-            LlmProviderType.GROQ -> callOpenAiCompatible(
-                endpoint = "https://api.groq.com/openai/v1/chat/completions",
-                apiKey = settings.groqApiKey,
-                model = "llama-3.3-70b-versatile",
-                prompt = prompt
+            LlmProviderType.OPENROUTER -> Triple(
+                "https://openrouter.ai/api/v1/chat/completions",
+                settings.openRouterApiKey,
+                settings.openRouterModel.ifBlank { "google/gemini-2.5-flash" }
             )
+            LlmProviderType.GROQ -> Triple(
+                "https://api.groq.com/openai/v1/chat/completions",
+                settings.groqApiKey,
+                "llama-3.3-70b-versatile"
+            )
+            LlmProviderType.GEMINI -> error("unreachable")
+        }
+
+        return try {
+            callOpenAiCompatible(
+                endpoint = endpoint,
+                apiKey = apiKey,
+                model = model,
+                prompt = prompt,
+                mediaParts = mediaParts,
+                settings = settings,
+                httpExecutor = httpExecutor,
+                delayFn = delayFn,
+                nowMsFn = nowMsFn
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            if (settings.geminiKeyList().isNotEmpty()) {
+                DiagnosticsLogger.warn(
+                    "LLM",
+                    "${provider.label} failed after retries (${err.message}) -> falling back to Gemini",
+                    err
+                )
+                callGeminiWithRotation(
+                    prompt = prompt,
+                    settings = settings,
+                    mediaParts = mediaParts,
+                    httpExecutor = httpExecutor,
+                    delayFn = delayFn,
+                    nowMsFn = nowMsFn
+                )
+            } else {
+                throw err
+            }
         }
     }
 
+    internal fun shouldUseJsonMimeType(model: String): Boolean =
+        !model.trim().startsWith("gemma-", ignoreCase = true)
+
     /**
      * Rotates cleanly across ALL configured Gemini keys (unlimited) AND the full active model pool
-     * (13+ verified free-tier-eligible models), skipping dead 404 / limit:0 models cleanly and retrying
-     * after a brief breather if transient 429/503 spikes hit the whole pool on round 1.
+     * (13+ verified free-tier-eligible models), skipping dead 404 / limit:0 models cleanly,
+     * honoring cooldown waits, evicting stale sockets on reset, and adapting Gemma JSON mode.
      */
-    private suspend fun callGeminiWithRotation(
+    internal suspend fun callGeminiWithRotation(
         prompt: String,
         settings: AppSettings,
-        mediaParts: List<InlineMediaPart>
+        mediaParts: List<InlineMediaPart>,
+        httpExecutor: suspend (Request, Boolean) -> Pair<Int, String> = ::executeOkHttp,
+        delayFn: suspend (Long) -> Unit = { delay(it) },
+        nowMsFn: () -> Long = { System.currentTimeMillis() }
     ): String {
         val keys = settings.geminiKeyList()
         require(keys.isNotEmpty()) { "Gemini API Key မရှိပါ။ Settings ထဲမှာ Key ထည့်ပါ။" }
@@ -83,7 +156,10 @@ object LlmTranslationEngine {
 
         var lastError: Throwable? = null
         val deadThisCall = LinkedHashSet<String>()
+        val modelsWithoutJsonMode = HashSet<String>()
+        var preferHttp11 = false
         val maxRounds = 2
+
         for (round in 1..maxRounds) {
             var sawTransientError = false
             for (model in models) {
@@ -92,27 +168,88 @@ object LlmTranslationEngine {
                 var quotaZeroHits = 0
                 var overloadHits = 0
                 val attemptsForModel = keys.size.coerceAtLeast(1)
+
                 for (attempt in 0 until attemptsForModel) {
-                    val key = ApiKeyRotator.pickNextKey(keys, model = model, excludeKeys = triedForModel)
-                        ?: keys[attempt % keys.size]
+                    TaskPauseController.awaitIfPaused()
+                    val waitMs = ApiKeyRotator.earliestWaitMs(
+                        keys = keys,
+                        model = model,
+                        excludeKeys = triedForModel,
+                        nowMs = nowMsFn()
+                    )
+                    if (waitMs > 0L) {
+                        if (waitMs <= 5_000L) {
+                            delayFn(waitMs)
+                        } else if (attempt == 0 && round == 1) {
+                            // Try next model first instead of stalling on a long cooldown in round 1
+                            sawTransientError = true
+                            break
+                        } else {
+                            delayFn(waitMs.coerceAtMost(5_000L))
+                        }
+                    }
+
+                    val key = ApiKeyRotator.pickNextKey(
+                        keys = keys,
+                        model = model,
+                        excludeKeys = triedForModel,
+                        nowMs = nowMsFn()
+                    ) ?: keys[attempt % keys.size]
                     triedForModel.add(key)
+
                     try {
-                        return callGeminiSingle(key, model, prompt, mediaParts)
+                        val useJsonMime = shouldUseJsonMimeType(model) && model !in modelsWithoutJsonMode
+                        return try {
+                            callGeminiSingle(
+                                apiKey = key,
+                                model = model,
+                                prompt = prompt,
+                                mediaParts = mediaParts,
+                                useJsonMimeType = useJsonMime,
+                                preferHttp11 = preferHttp11,
+                                httpExecutor = httpExecutor
+                            )
+                        } catch (firstErr: Throwable) {
+                            val code = NetworkRetryPolicy.extractHttpStatusCode(firstErr)
+                            val msg = firstErr.message.orEmpty()
+                            if (useJsonMime && NetworkRetryPolicy.isJsonModeRejected400(code, msg)) {
+                                modelsWithoutJsonMode.add(model)
+                                DiagnosticsLogger.warn("Gemini", "[$model] Rejected responseMimeType=application/json -> retrying without JSON mode")
+                                callGeminiSingle(
+                                    apiKey = key,
+                                    model = model,
+                                    prompt = prompt,
+                                    mediaParts = mediaParts,
+                                    useJsonMimeType = false,
+                                    preferHttp11 = preferHttp11,
+                                    httpExecutor = httpExecutor
+                                )
+                            } else {
+                                throw firstErr
+                            }
+                        }
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (t: Throwable) {
+                        val kind = NetworkRetryPolicy.classifyFailure(t)
                         val msg = t.message.orEmpty()
-                        when {
-                            msg.contains("404") || msg.contains("no longer available", ignoreCase = true) || msg.contains("not found", ignoreCase = true) -> {
+                        when (kind) {
+                            HttpFailureKind.NOT_FOUND_404 -> {
                                 deadThisCall.add(model)
                                 DiagnosticsLogger.warn("Gemini", "Model $model deprecated/404 -> skipping permanently")
                                 if (lastError == null) lastError = t
                                 break
                             }
-                            msg.contains("429") || msg.contains("RESOURCE_EXHAUSTED") -> {
+                            HttpFailureKind.BAD_REQUEST_400 -> {
+                                deadThisCall.add(model)
+                                DiagnosticsLogger.warn("Gemini", "[$model] HTTP 400 request rejected -> skipping model", t)
+                                lastError = t
+                                break
+                            }
+                            HttpFailureKind.RATE_LIMIT_429 -> {
                                 lastError = t
                                 if (ApiKeyRotator.isQuotaZeroError(msg)) {
-                                    ApiKeyRotator.markRateLimited(key, model = model, cooldownMs = 1_800_000L)
+                                    ApiKeyRotator.markRateLimited(key, model = model, cooldownMs = 1_800_000L, nowMs = nowMsFn())
                                     quotaZeroHits++
                                     DiagnosticsLogger.warn("Gemini", "[$model] Free tier limit=0, rotating")
                                     if (quotaZeroHits >= minOf(keys.size, 2)) {
@@ -121,46 +258,80 @@ object LlmTranslationEngine {
                                     }
                                 } else {
                                     sawTransientError = true
-                                    ApiKeyRotator.markRateLimited(key, model = model, cooldownMs = 60_000L)
+                                    ApiKeyRotator.markRateLimited(key, model = model, cooldownMs = 60_000L, nowMs = nowMsFn())
                                     DiagnosticsLogger.log("Gemini", "[$model] Key rate limited (429), rotating key")
-                                    delay(220L)
+                                    delayFn(220L)
                                 }
                             }
-                            msg.contains("503") || msg.contains("UNAVAILABLE") -> {
+                            HttpFailureKind.OVERLOAD_503 -> {
                                 lastError = t
                                 sawTransientError = true
                                 overloadHits++
-                                ApiKeyRotator.markOverloaded(key, model = model, cooldownMs = 15_000L)
+                                ApiKeyRotator.markOverloaded(key, model = model, cooldownMs = 15_000L, nowMs = nowMsFn())
                                 DiagnosticsLogger.warn("Gemini", "[$model] High demand (503), rotating key/model")
                                 if (overloadHits >= minOf(keys.size, 3)) break
-                                delay(250L)
+                                delayFn(250L)
                             }
-                            msg.contains("401") || msg.contains("403") || msg.contains("API_KEY_INVALID") -> {
+                            HttpFailureKind.AUTH_INVALID_401 -> {
                                 lastError = t
-                                ApiKeyRotator.markInvalid(key)
-                                DiagnosticsLogger.log("Gemini", "[$model] Key rejected, skipping")
+                                ApiKeyRotator.markInvalid(key, nowMs = nowMsFn())
+                                DiagnosticsLogger.log("Gemini", "[$model] Key invalid (401), skipping")
+                            }
+                            HttpFailureKind.FORBIDDEN_403 -> {
+                                lastError = t
+                                ApiKeyRotator.markForbidden(key, model = model, nowMs = nowMsFn())
+                                DiagnosticsLogger.warn("Gemini", "[$model] Key forbidden (403) on this model, rotating")
+                            }
+                            HttpFailureKind.TRANSIENT_IO,
+                            HttpFailureKind.SERVER_ERROR_5XX -> {
+                                lastError = t
+                                sawTransientError = true
+                                val isIo = kind == HttpFailureKind.TRANSIENT_IO || NetworkRetryPolicy.isConnectionResetOrIo(t)
+                                if (isIo) {
+                                    HttpClientProvider.evictAllPools()
+                                    preferHttp11 = true
+                                }
+                                val backoff = NetworkRetryPolicy.computeBackoffDelayMs(
+                                    attemptIndex = attempt.coerceAtMost(2),
+                                    baseDelayMs = 450L,
+                                    maxDelayMs = 4_000L
+                                )
+                                DiagnosticsLogger.warn(
+                                    "Gemini",
+                                    "[$model] Transient $kind${if (isIo) " (pools evicted, HTTP/1.1)" else ""}, backoff ${backoff}ms",
+                                    t
+                                )
+                                delayFn(backoff)
                             }
                             else -> {
                                 lastError = t
                                 sawTransientError = true
-                                delay(350L)
+                                delayFn(350L)
                             }
                         }
                     }
                 }
             }
             if (!sawTransientError || round >= maxRounds) break
-            DiagnosticsLogger.warn("Gemini", "All models temporarily busy (429/503), waiting 2.5s before round ${round + 1}...")
-            delay(2_500L)
+            val liveModels = models.filterNot { it in deadThisCall }
+            val minCooldownWait = liveModels.minOfOrNull {
+                ApiKeyRotator.earliestWaitMs(keys, model = it, nowMs = nowMsFn())
+            } ?: 2_500L
+            val breatherMs = minCooldownWait.coerceIn(1_500L, 8_000L)
+            DiagnosticsLogger.warn("Gemini", "All models temporarily busy, waiting ${breatherMs}ms before round ${round + 1}...")
+            delayFn(breatherMs)
         }
         throw IllegalStateException("Gemini API ခေါ်မရပါ: ${lastError?.message ?: "unknown error"}", lastError)
     }
 
-    private fun callGeminiSingle(
+    internal suspend fun callGeminiSingle(
         apiKey: String,
         model: String,
         prompt: String,
-        mediaParts: List<InlineMediaPart>
+        mediaParts: List<InlineMediaPart>,
+        useJsonMimeType: Boolean = shouldUseJsonMimeType(model),
+        preferHttp11: Boolean = false,
+        httpExecutor: suspend (Request, Boolean) -> Pair<Int, String> = ::executeOkHttp
     ): String {
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey"
         val parts = JsonArray()
@@ -182,7 +353,9 @@ object LlmTranslationEngine {
             })
             add("generationConfig", JsonObject().apply {
                 addProperty("temperature", 0.35)
-                addProperty("responseMimeType", "application/json")
+                if (useJsonMimeType) {
+                    addProperty("responseMimeType", "application/json")
+                }
             })
         }
 
@@ -190,36 +363,54 @@ object LlmTranslationEngine {
             .url(url)
             .post(gson.toJson(payload).toRequestBody(jsonMedia))
             .build()
-        HttpClientProvider.defaultClient.newCall(req).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("HTTP ${resp.code}: ${body.take(260)}")
-            }
-            val root = parseJsonLenient(body)?.takeIf { it.isJsonObject }?.asJsonObject
-                ?: throw IllegalStateException("Gemini returned invalid or non-object JSON: ${body.take(180)}")
-            val candidates = root.get("candidates")?.takeIf { it.isJsonArray }?.asJsonArray
-                ?: throw IllegalStateException("Gemini candidates empty")
-            val firstCand = candidates.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
-                ?: throw IllegalStateException("Gemini candidates empty")
-            val firstParts = firstCand.get("content")?.takeIf { it.isJsonObject }?.asJsonObject
-                ?.get("parts")?.takeIf { it.isJsonArray }?.asJsonArray
-                ?: throw IllegalStateException("Gemini content parts missing")
-            return buildString {
-                firstParts.forEach { el ->
-                    el.takeIf { it.isJsonObject }?.asJsonObject
-                        ?.get("text")?.takeIf { it.isJsonPrimitive }?.asString?.let { append(it) }
-                }
-            }.trim()
+        val (code, body) = httpExecutor(req, preferHttp11)
+        if (code !in 200..299) {
+            throw HttpStatusException(code, body, "HTTP $code: ${body.take(260)}")
         }
+        val root = parseJsonLenient(body)?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: throw IllegalStateException("Gemini returned invalid or non-object JSON: ${body.take(180)}")
+        val candidates = root.get("candidates")?.takeIf { it.isJsonArray }?.asJsonArray
+            ?: throw IllegalStateException("Gemini candidates empty")
+        val firstCand = candidates.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: throw IllegalStateException("Gemini candidates empty")
+        val firstParts = firstCand.get("content")?.takeIf { it.isJsonObject }?.asJsonObject
+            ?.get("parts")?.takeIf { it.isJsonArray }?.asJsonArray
+            ?: throw IllegalStateException("Gemini content parts missing")
+        return buildString {
+            firstParts.forEach { el ->
+                el.takeIf { it.isJsonObject }?.asJsonObject
+                    ?.get("text")?.takeIf { it.isJsonPrimitive }?.asString?.let { append(it) }
+            }
+        }.trim()
     }
 
-    private fun callOpenAiCompatible(
+    internal suspend fun callOpenAiCompatible(
         endpoint: String,
         apiKey: String,
         model: String,
-        prompt: String
+        prompt: String,
+        mediaParts: List<InlineMediaPart> = emptyList(),
+        settings: AppSettings? = null,
+        httpExecutor: suspend (Request, Boolean) -> Pair<Int, String> = ::executeOkHttp,
+        delayFn: suspend (Long) -> Unit = { delay(it) },
+        nowMsFn: () -> Long = { System.currentTimeMillis() }
     ): String {
+        if (mediaParts.isNotEmpty()) {
+            return if (settings != null) {
+                callGeminiWithRotation(
+                    prompt = prompt,
+                    settings = settings,
+                    mediaParts = mediaParts,
+                    httpExecutor = httpExecutor,
+                    delayFn = delayFn,
+                    nowMsFn = nowMsFn
+                )
+            } else {
+                throw IllegalArgumentException("Inline media parts require Gemini provider")
+            }
+        }
         require(apiKey.isNotBlank()) { "API key missing for $endpoint" }
+
         val payload = JsonObject().apply {
             addProperty("model", model)
             addProperty("temperature", 0.35)
@@ -230,15 +421,29 @@ object LlmTranslationEngine {
                 })
             })
         }
-        val req = Request.Builder()
-            .url(endpoint)
-            .addHeader("Authorization", "Bearer $apiKey")
-            .post(gson.toJson(payload).toRequestBody(jsonMedia))
-            .build()
-        HttpClientProvider.defaultClient.newCall(req).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                throw IllegalStateException("HTTP ${resp.code}: ${body.take(260)}")
+        val reqBodyJson = gson.toJson(payload)
+        var preferHttp11 = false
+
+        return NetworkRetryPolicy.retrySuspendWithBackoff(
+            tag = "OpenAI-Compat",
+            maxAttempts = 4,
+            baseDelayMs = 800L,
+            maxDelayMs = 8_000L,
+            delayFn = delayFn,
+            onBeforeRetry = { _, err, kind, _ ->
+                if (kind == HttpFailureKind.TRANSIENT_IO || NetworkRetryPolicy.isConnectionResetOrIo(err)) {
+                    preferHttp11 = true
+                }
+            }
+        ) {
+            val req = Request.Builder()
+                .url(endpoint)
+                .addHeader("Authorization", "Bearer $apiKey")
+                .post(reqBodyJson.toRequestBody(jsonMedia))
+                .build()
+            val (code, body) = httpExecutor(req, preferHttp11)
+            if (code !in 200..299) {
+                throw HttpStatusException(code, body, "HTTP $code: ${body.take(260)}")
             }
             val root = parseJsonLenient(body)?.takeIf { it.isJsonObject }?.asJsonObject
                 ?: throw IllegalStateException("LLM returned invalid or non-object JSON: ${body.take(180)}")
@@ -246,7 +451,7 @@ object LlmTranslationEngine {
                 ?: throw IllegalStateException("LLM choices missing")
             val first = choices.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
                 ?: throw IllegalStateException("LLM choices empty")
-            return first.get("message")?.takeIf { it.isJsonObject }?.asJsonObject
+            first.get("message")?.takeIf { it.isJsonObject }?.asJsonObject
                 ?.get("content")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
         }
     }

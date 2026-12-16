@@ -24,6 +24,7 @@ import com.jirocap.app.engine.tts.VoicePreviewManager
 import com.jirocap.app.engine.tts.VoicePreviewUiState
 import com.jirocap.app.engine.video.VideoOrientationUtils
 import com.jirocap.app.util.DiagnosticsLogger
+import com.jirocap.app.util.StoragePreflightChecker
 import com.jirocap.app.util.TaskPauseController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -219,6 +220,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val id = UUID.randomUUID().toString()
                 val dir = File(app.filesDir, "projects/$id").apply { mkdirs() }
+                val srcBytes = runCatching {
+                    app.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: 0L
+                }.getOrDefault(0L)
+                if (srcBytes > 0L) {
+                    StoragePreflightChecker.requireSpace(
+                        dir = dir,
+                        requiredBytes = srcBytes + StoragePreflightChecker.SAFETY_MARGIN_BYTES,
+                        operationLabel = "Video Import"
+                    )
+                }
                 val dest = File(dir, "source.mp4")
                 app.contentResolver.openInputStream(uri)?.use { inp ->
                     dest.outputStream().use { out -> inp.copyTo(out) }

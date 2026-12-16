@@ -32,7 +32,8 @@ data class VoicePreviewUiState(
 
 /**
  * Live TTS & Voice Clone preview player for VoicesScreen and StudioScreen Step 4.
- * Supports Edge TTS (all 12 voices), Nara Offline (4 voices), Gemini TTS (4 voices),
+ * Supports Edge TTS (all 12 voices, with Gemini/Nara fallback on 403 or socket reset),
+ * Nara Offline (4 voices, releasing ONNX sessions cleanly), Gemini TTS (4 voices),
  * and VoxCPM2 (Reference clip playback + live Server Clone sample).
  */
 class VoicePreviewManager(
@@ -136,36 +137,66 @@ class VoicePreviewManager(
                         outputFile = mp3
                     )
                     mp3
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (err: Throwable) {
-                    if (TtsOrchestrator.isEdgeBlocked403(err) && settings.geminiKeyList().isNotEmpty()) {
-                        val wav = File(previewDir, "edge_fallback_${profile.voiceCode.hashCode().toUInt().toString(16)}.wav")
-                        GeminiTtsClient.synthesizeToWav(
-                            text = sampleText,
-                            voiceName = TtsOrchestrator.fallbackGeminiVoiceFor(profile.voiceCode, profile.gender),
-                            settings = settings,
-                            outputWav = wav
-                        )
-                    } else {
-                        throw err
+                    if (!TtsOrchestrator.shouldFallbackFromEdge(err)) throw err
+                    if (settings.geminiKeyList().isNotEmpty()) {
+                        try {
+                            val wav = File(previewDir, "edge_fallback_${profile.voiceCode.hashCode().toUInt().toString(16)}.wav")
+                            return GeminiTtsClient.synthesizeToWav(
+                                text = sampleText,
+                                voiceName = TtsOrchestrator.fallbackGeminiVoiceFor(profile.voiceCode, profile.gender),
+                                settings = settings,
+                                outputWav = wav
+                            )
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (gemErr: Throwable) {
+                            DiagnosticsLogger.warn("VoicePreview", "Gemini fallback preview failed: ${gemErr.message}")
+                        }
                     }
+
+                    val naraClient = NaraTtsClient(appContext)
+                    try {
+                        val installed = naraClient.installedVoiceKeys()
+                        if (installed.isNotEmpty()) {
+                            val naraKey = TtsOrchestrator.pickNaraFallbackVoice(installed, profile.voiceCode, profile.gender)
+                            val speed = (1.0f + (ratePercent / 100f)).coerceIn(0.75f, 1.35f)
+                            val wav = File(previewDir, "edge_nara_fallback_${naraKey}_$ratePercent.wav")
+                            return naraClient.synthesizeToWav(
+                                text = sampleText,
+                                voiceKey = naraKey,
+                                speed = speed,
+                                outWavFile = wav
+                            )
+                        }
+                    } finally {
+                        runCatching { naraClient.release() }
+                    }
+                    throw err
                 }
             }
 
             TtsEngineType.NARA_OFFLINE -> {
                 val client = NaraTtsClient(appContext)
-                if (!client.isVoiceInstalled(profile.voiceCode)) {
-                    error("Nara Offline (${profile.displayName}) ကို အရင် Download ဆွဲပေးပါ။")
+                try {
+                    if (!client.isVoiceInstalled(profile.voiceCode)) {
+                        error("Nara Offline (${profile.displayName}) ကို အရင် Download ဆွဲပေးပါ။")
+                    }
+                    val speed = (1.0f + (ratePercent / 100f)).coerceIn(0.75f, 1.35f)
+                    val hash = "${profile.voiceCode}|$ratePercent".hashCode().toUInt().toString(16)
+                    val wav = File(previewDir, "nara_$hash.wav")
+                    if (wav.exists() && wav.length() > 2000L) return wav
+                    client.synthesizeToWav(
+                        text = sampleText,
+                        voiceKey = profile.voiceCode,
+                        speed = speed,
+                        outWavFile = wav
+                    )
+                } finally {
+                    runCatching { client.release() }
                 }
-                val speed = (1.0f + (ratePercent / 100f)).coerceIn(0.75f, 1.35f)
-                val hash = "${profile.voiceCode}|$ratePercent".hashCode().toUInt().toString(16)
-                val wav = File(previewDir, "nara_$hash.wav")
-                if (wav.exists() && wav.length() > 2000L) return wav
-                client.synthesizeToWav(
-                    text = sampleText,
-                    voiceKey = profile.voiceCode,
-                    speed = speed,
-                    outWavFile = wav
-                )
             }
 
             TtsEngineType.GEMINI_TTS -> {
