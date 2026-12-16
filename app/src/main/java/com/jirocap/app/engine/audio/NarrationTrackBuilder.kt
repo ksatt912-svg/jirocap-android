@@ -71,7 +71,8 @@ object NarrationTrackBuilder {
 
         val origGain = when {
             mode == WorkflowMode.DUBBING && renderConfig.dubMixModeId == DubAudioMixMode.MUTE_ORIGINAL.id -> 0f
-            mode == WorkflowMode.DUBBING -> 0.35f
+            mode == WorkflowMode.DUBBING && renderConfig.dubMixModeId == DubAudioMixMode.VOCAL_ATTENUATE_DUCK.id -> 0.50f
+            mode == WorkflowMode.DUBBING -> 0.38f
             else -> renderConfig.originalAudioVolume.coerceIn(0f, 1f)
         }
         val origHeader = if (origGain > 0.01f && originalWavFile != null && originalWavFile.exists()) {
@@ -147,7 +148,7 @@ object NarrationTrackBuilder {
                         val origSlice = readMonoWindowResampled(origRaf, origHeader, winStart, winLen, loop = false)
                         val len = min(origSlice.size, winLen)
                         for (i in 0 until len) {
-                            val duck = if (speechActive[i]) 0.28f else 1.0f
+                            val duck = if (speechActive[i]) 0.24f else 1.0f
                             mix[i] += origSlice[i] * origGain * duck
                         }
                     }

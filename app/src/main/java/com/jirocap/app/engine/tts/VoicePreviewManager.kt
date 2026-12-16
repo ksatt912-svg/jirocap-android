@@ -140,7 +140,7 @@ class VoicePreviewManager(
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (err: Throwable) {
-                    if (!TtsOrchestrator.shouldFallbackFromEdge(err)) throw err
+                    if (!settings.allowTtsEngineFallback || !TtsOrchestrator.shouldFallbackFromEdge(err)) throw err
                     if (settings.geminiKeyList().isNotEmpty()) {
                         try {
                             val wav = File(previewDir, "edge_fallback_${profile.voiceCode.hashCode().toUInt().toString(16)}.wav")

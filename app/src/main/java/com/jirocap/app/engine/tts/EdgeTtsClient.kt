@@ -50,8 +50,8 @@ data class EdgeSynthesisResult(
  * - Atomic MP3 writes
  */
 object EdgeTtsClient {
-    private const val MAX_RETRY_ATTEMPTS = 4
-    private const val BASE_RETRY_DELAY_MS = 1_000L
+    private const val MAX_RETRY_ATTEMPTS = 5
+    private const val BASE_RETRY_DELAY_MS = 800L
     private const val MAX_RETRY_DELAY_MS = 5_000L
 
     suspend fun synthesizeToMp3(
@@ -60,9 +60,17 @@ object EdgeTtsClient {
         ratePercent: Int = 0,
         pitchHz: Int = 0,
         enableWordBoundary: Boolean = false,
-        outputFile: File
+        outputFile: File,
+        onTransientFailure: (suspend (Throwable) -> Unit)? = null
     ): EdgeSynthesisResult = withContext(Dispatchers.IO) {
-        val result = synthesizeBytes(text, voiceName, ratePercent, pitchHz, enableWordBoundary)
+        val result = synthesizeBytesInternal(
+            text = text,
+            voiceName = voiceName,
+            ratePercent = ratePercent,
+            pitchHz = pitchHz,
+            enableWordBoundary = enableWordBoundary,
+            onTransientFailure = onTransientFailure
+        )
         HttpClientProvider.writeBytesAtomically(outputFile, result.audioBytes)
         result
     }
@@ -92,7 +100,8 @@ object EdgeTtsClient {
         attemptOnceFn: suspend (String, String, Int, Int, Boolean) -> EdgeSynthesisResult = ::synthesizeBytesOnce,
         delayFn: suspend (Long) -> Unit = { delay(it) },
         pauseAwaitFn: suspend () -> Unit = { TaskPauseController.awaitIfPaused() },
-        evictPoolsFn: () -> Unit = { HttpClientProvider.evictAllPools() }
+        evictPoolsFn: () -> Unit = { HttpClientProvider.evictWebSocketPool() },
+        onTransientFailure: (suspend (Throwable) -> Unit)? = null
     ): EdgeSynthesisResult {
         var activeVoice = voiceName
         var clockSkewRetried = false
@@ -144,6 +153,7 @@ object EdgeTtsClient {
                 if (kind == HttpFailureKind.TRANSIENT_IO || NetworkRetryPolicy.isConnectionResetOrIo(err)) {
                     runCatching { evictPoolsFn() }
                 }
+                runCatching { onTransientFailure?.invoke(err) }
                 val backoffMs = NetworkRetryPolicy.computeBackoffDelayMs(
                     attemptIndex = attempt,
                     baseDelayMs = BASE_RETRY_DELAY_MS,

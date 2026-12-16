@@ -427,6 +427,9 @@ object TtsOrchestrator {
         if (TtsEngineType.fromId(renderConfig.ttsEngineId) == TtsEngineType.VOXCPM2) {
             val reason = VoxCpmClient.preflightUnavailableReason(settings.voxCpmEndpointUrl)
             if (reason != null) {
+                if (!settings.allowTtsEngineFallback) {
+                    throw IllegalStateException("VoxCPM2 unavailable (strict standalone mode): $reason")
+                }
                 DiagnosticsLogger.warn(
                     "TTS",
                     "VoxCPM2 unavailable -> auto-switching this run to Edge TTS (my-MM-NilarNeural). Reason: $reason"
@@ -471,7 +474,7 @@ object TtsOrchestrator {
         if (flowMode == SynthesisFlowMode.FLOW) {
             return try {
                 if (engine == TtsEngineType.EDGE_TTS) {
-                    synthesizeEdgeFlowGroups(ttsDir, segments, activeSegments, renderConfig, onSegmentReady, onProgress)
+                    synthesizeEdgeFlowGroups(ttsDir, segments, activeSegments, renderConfig, settings, onSegmentReady, onProgress)
                 } else {
                     synthesizeUniversalFlowGroups(
                         context = context,
@@ -489,7 +492,7 @@ object TtsOrchestrator {
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Throwable) {
-                if (engine == TtsEngineType.EDGE_TTS && shouldFallbackFromEdge(err)) {
+                if (engine == TtsEngineType.EDGE_TTS && settings.allowTtsEngineFallback && shouldFallbackFromEdge(err)) {
                     val hasGemini = settings.geminiKeyList().isNotEmpty()
                     if (hasGemini) {
                         DiagnosticsLogger.warn(
@@ -569,15 +572,19 @@ object TtsOrchestrator {
         allSegments: List<SegmentEntity>,
         activeSegments: List<SegmentEntity>,
         config: RenderConfigEntity,
+        settings: AppSettings,
         onSegmentReady: suspend (SegmentEntity) -> Unit,
         onProgress: (String, Int) -> Unit
     ): List<SegmentEntity> = coroutineScope {
         val updatedById = ConcurrentHashMap<String, SegmentEntity>()
         allSegments.forEach { updatedById[it.id] = it }
-        val groups = activeSegments.chunked(6)
+        val groups = buildFlowParagraphGroups(activeSegments, config.ttsVoiceId, maxLines = 6, maxChars = 360)
         val totalLines = activeSegments.size
         val doneLines = AtomicInteger(0)
         val gate = AdaptiveConcurrencyGate(maxLimit = recommendedWorkerCount(TtsEngineType.EDGE_TTS, "", 0))
+        val fbEngines = if (settings.allowTtsEngineFallback) {
+            listOf(TtsEngineType.GEMINI_TTS, TtsEngineType.NARA_OFFLINE)
+        } else emptyList()
         onProgress("Edge Flow TTS (${gate.currentLimit()}x adaptive · ${groups.size} groups)...", 2)
 
         val jobs = groups.mapIndexed { gIdx, group ->
@@ -594,7 +601,7 @@ object TtsOrchestrator {
                             ratePercent = config.ttsRatePercent,
                             pitchHz = config.ttsPitchHz,
                             flowMode = SynthesisFlowMode.FLOW,
-                            fallbackEngines = listOf(TtsEngineType.GEMINI_TTS, TtsEngineType.NARA_OFFLINE)
+                            fallbackEngines = fbEngines
                         )
                     }
                     if (reused.all { it != null }) {
@@ -629,10 +636,24 @@ object TtsOrchestrator {
                             ratePercent = config.ttsRatePercent,
                             pitchHz = config.ttsPitchHz,
                             enableWordBoundary = true,
-                            outputFile = groupMp3
+                            outputFile = groupMp3,
+                            onTransientFailure = { err ->
+                                if (NetworkRetryPolicy.isConnectionResetOrIo(err) || NetworkRetryPolicy.isRetryable(NetworkRetryPolicy.classifyFailure(err))) {
+                                    val newLimit = gate.onTransientFailure()
+                                    DiagnosticsLogger.warn("TTS", "Edge Flow stepped down concurrency to ${newLimit}x after socket reset")
+                                }
+                            }
                         )
-                        AudioExtractor.decodeAudioToMonoWav(groupMp3, groupWav, targetSampleRate = 24_000)
+                        AudioExtractor.decodeAudioToMonoWav(
+                            inputFile = groupMp3,
+                            outputWav = groupWav,
+                            targetSampleRate = 24_000,
+                            allowEmptySilenceFallback = false
+                        )
                         val pcm = AudioPcmDsp.readWavMono(groupWav)
+                        check(pcm.samples.isNotEmpty() && AudioPcmDsp.computeRms(pcm.samples) > 1e-4) {
+                            "Edge Flow decoded silent audio for group $gIdx"
+                        }
                         val totalDurMs = (pcm.samples.size * 1000L) / pcm.sampleRate.coerceAtLeast(1)
                         val spans = EdgeTtsClient.computeFlowLineTimeSpans(
                             lines = group.map { it.burmeseText.trim() },
@@ -736,7 +757,9 @@ object TtsOrchestrator {
                                     ratePercent = config.ttsRatePercent,
                                     pitchHz = config.ttsPitchHz,
                                     flowMode = SynthesisFlowMode.FLOW,
-                                    fallbackEngines = listOf(TtsEngineType.EDGE_TTS, TtsEngineType.GEMINI_TTS, TtsEngineType.NARA_OFFLINE)
+                                    fallbackEngines = if (settings.allowTtsEngineFallback) {
+                                        listOf(TtsEngineType.EDGE_TTS, TtsEngineType.GEMINI_TTS, TtsEngineType.NARA_OFFLINE)
+                                    } else emptyList()
                                 )
                             }
                             if (reused.all { it != null }) {
@@ -918,6 +941,7 @@ object TtsOrchestrator {
         val workers = recommendedWorkerCount(activeEngine, settings.voxCpmEndpointUrl, settings.geminiKeyList().size)
         if (workers > 1 && (activeEngine == TtsEngineType.EDGE_TTS || activeEngine == TtsEngineType.GEMINI_TTS)) {
             val lazyNara = lazy { NaraTtsClient(context) }
+            val edgeGate = AdaptiveConcurrencyGate(maxLimit = workers)
             try {
                 return synthesizeParallelClassicInternal(
                     ttsDir = ttsDir,
@@ -939,11 +963,25 @@ object TtsOrchestrator {
                                 ratePercent = config.ttsRatePercent,
                                 pitchHz = config.ttsPitchHz,
                                 enableWordBoundary = false,
-                                outputFile = mp3
+                                outputFile = mp3,
+                                onTransientFailure = { err ->
+                                    if (NetworkRetryPolicy.isConnectionResetOrIo(err) || NetworkRetryPolicy.isRetryable(NetworkRetryPolicy.classifyFailure(err))) {
+                                        val newLimit = edgeGate.onTransientFailure()
+                                        DiagnosticsLogger.warn("TTS", "EdgeTTS stepped down concurrency to ${newLimit}x after socket reset")
+                                    }
+                                }
                             )
-                            AudioExtractor.decodeAudioToMonoWav(mp3, wav, targetSampleRate = 24_000)
+                            AudioExtractor.decodeAudioToMonoWav(
+                                inputFile = mp3,
+                                outputWav = wav,
+                                targetSampleRate = 24_000,
+                                allowEmptySilenceFallback = false
+                            )
                             val pcm = AudioPcmDsp.readWavMono(wav)
                             val trimmed = AudioPcmDsp.trimLongSilences(pcm.samples, pcm.sampleRate, minSilenceMs = 900, keepSilenceMs = 250)
+                            check(trimmed.isNotEmpty() && AudioPcmDsp.computeRms(trimmed) > 1e-4) {
+                                "EdgeTTS decoded silent WAV for line #${seg.orderIndex + 1}"
+                            }
                             HttpClientProvider.writeToFileAtomically(wav) { tmp ->
                                 AudioPcmDsp.writeWavMono(trimmed, pcm.sampleRate, tmp)
                             }
@@ -973,7 +1011,8 @@ object TtsOrchestrator {
                         )
                     },
                     onSegmentReady = onSegmentReady,
-                    onProgress = onProgress
+                    onProgress = onProgress,
+                    edgeGate = edgeGate
                 )
             } finally {
                 if (lazyNara.isInitialized()) {
@@ -1000,7 +1039,7 @@ object TtsOrchestrator {
                     ratePercent = config.ttsRatePercent,
                     pitchHz = config.ttsPitchHz,
                     flowMode = SynthesisFlowMode.CLASSIC,
-                    fallbackEngines = if (activeEngine == TtsEngineType.EDGE_TTS) {
+                    fallbackEngines = if (settings.allowTtsEngineFallback && activeEngine == TtsEngineType.EDGE_TTS) {
                         listOf(TtsEngineType.GEMINI_TTS, TtsEngineType.NARA_OFFLINE)
                     } else emptyList()
                 )
@@ -1037,9 +1076,17 @@ object TtsOrchestrator {
                                     enableWordBoundary = false,
                                     outputFile = mp3
                                 )
-                                AudioExtractor.decodeAudioToMonoWav(mp3, wavFile, targetSampleRate = 24_000)
+                                AudioExtractor.decodeAudioToMonoWav(
+                                    inputFile = mp3,
+                                    outputWav = wavFile,
+                                    targetSampleRate = 24_000,
+                                    allowEmptySilenceFallback = false
+                                )
                                 val pcm = AudioPcmDsp.readWavMono(wavFile)
                                 val trimmed = AudioPcmDsp.trimLongSilences(pcm.samples, pcm.sampleRate, minSilenceMs = 900, keepSilenceMs = 250)
+                                check(trimmed.isNotEmpty() && AudioPcmDsp.computeRms(trimmed) > 1e-4) {
+                                    "EdgeTTS decoded silent WAV for line #${seg.orderIndex + 1}"
+                                }
                                 HttpClientProvider.writeToFileAtomically(wavFile) { tmp ->
                                     AudioPcmDsp.writeWavMono(trimmed, pcm.sampleRate, tmp)
                                 }
@@ -1097,7 +1144,7 @@ object TtsOrchestrator {
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (err: Throwable) {
-                    if (activeEngine == TtsEngineType.EDGE_TTS && shouldFallbackFromEdge(err)) {
+                    if (settings.allowTtsEngineFallback && activeEngine == TtsEngineType.EDGE_TTS && shouldFallbackFromEdge(err)) {
                         val clientForCheck = fallbackNaraClient ?: NaraTtsClient(context).also { fallbackNaraClient = it }
                         val installedNara = clientForCheck.installedVoiceKeys()
                         val plan = resolveEdgeFallbackPlan(
@@ -1144,7 +1191,7 @@ object TtsOrchestrator {
                             }
                             EdgeFallbackEngine.NONE -> throw err
                         }
-                    } else if (initialEngine == TtsEngineType.EDGE_TTS && activeEngine == TtsEngineType.GEMINI_TTS) {
+                    } else if (settings.allowTtsEngineFallback && initialEngine == TtsEngineType.EDGE_TTS && activeEngine == TtsEngineType.GEMINI_TTS) {
                         val clientForCheck = fallbackNaraClient ?: NaraTtsClient(context).also { fallbackNaraClient = it }
                         val installedNara = clientForCheck.installedVoiceKeys()
                         val naraVoice = pickNaraFallbackVoice(installedNara, rawVoice, seg.speakerGender)
@@ -1217,7 +1264,7 @@ object TtsOrchestrator {
                         ratePercent = config.ttsRatePercent,
                         pitchHz = config.ttsPitchHz,
                         flowMode = SynthesisFlowMode.CLASSIC,
-                        fallbackEngines = if (initialEngine == TtsEngineType.EDGE_TTS) {
+                        fallbackEngines = if (settings.allowTtsEngineFallback && initialEngine == TtsEngineType.EDGE_TTS) {
                             listOf(TtsEngineType.EDGE_TTS, TtsEngineType.GEMINI_TTS, TtsEngineType.NARA_OFFLINE)
                         } else emptyList()
                     )
@@ -1256,7 +1303,7 @@ object TtsOrchestrator {
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (err: Throwable) {
-                        if (segEngine == TtsEngineType.EDGE_TTS && shouldFallbackFromEdge(err)) {
+                        if (settings.allowTtsEngineFallback && segEngine == TtsEngineType.EDGE_TTS && shouldFallbackFromEdge(err)) {
                             val newLimit = edgeGate.onTransientFailure()
                             val installedNara = runCatching { installedNaraVoicesProvider() }.getOrDefault(emptySet())
                             val plan = resolveEdgeFallbackPlan(
@@ -1307,7 +1354,7 @@ object TtsOrchestrator {
                                 }
                                 EdgeFallbackEngine.NONE -> throw err
                             }
-                        } else if (initialEngine == TtsEngineType.EDGE_TTS && segEngine == TtsEngineType.GEMINI_TTS) {
+                        } else if (settings.allowTtsEngineFallback && initialEngine == TtsEngineType.EDGE_TTS && segEngine == TtsEngineType.GEMINI_TTS) {
                             val installedNara = runCatching { installedNaraVoicesProvider() }.getOrDefault(emptySet())
                             val naraVoice = pickNaraFallbackVoice(installedNara, rawVoice, seg.speakerGender)
                             switchedFallbackEngine.set(TtsEngineType.NARA_OFFLINE)

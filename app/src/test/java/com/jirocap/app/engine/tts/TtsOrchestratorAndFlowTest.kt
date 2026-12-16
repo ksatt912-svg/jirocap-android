@@ -316,7 +316,7 @@ class TtsOrchestratorAndFlowTest {
             ttsVoiceId = "my-MM-NilarNeural",
             synthesisFlowModeId = SynthesisFlowMode.CLASSIC.id
         )
-        val settings = AppSettings(geminiKeysRaw = "gem-k1")
+        val settings = AppSettings(geminiKeysRaw = "gem-k1", allowTtsEngineFallback = true)
 
         // Pre-populate seg 0 (Edge cache) and seg 1 (Gemini fallback cache from earlier interrupted run)
         val edge0Key = TtsOrchestrator.buildSegmentCacheKey(
@@ -388,5 +388,87 @@ class TtsOrchestratorAndFlowTest {
         assertTrue(naraCalls.any { it.first == 3 })
         assertTrue(result.all { it.status == SegmentStatus.TTS_READY.name && it.ttsDurationMs > 0L })
         assertEquals(4, persisted.size)
+    }
+
+    @Test
+    fun standaloneTtsModeThrowsWithoutMixingEnginesWhenFallbackDisabled() = runBlocking {
+        val ttsDir = tempFolder.newFolder("tts_standalone")
+        val samplePcm = ShortArray(2_400) { 1200 }
+        val seg = SegmentEntity(
+            projectId = "p_strict",
+            orderIndex = 0,
+            startMs = 0L,
+            endMs = 1_500L,
+            originalText = "Hello",
+            burmeseText = "မင်္ဂလာပါ",
+            status = SegmentStatus.TRANSLATED.name
+        )
+        val config = RenderConfigEntity(
+            projectId = "p_strict",
+            ttsEngineId = TtsEngineType.EDGE_TTS.id,
+            ttsVoiceId = "my-MM-NilarNeural",
+            synthesisFlowModeId = SynthesisFlowMode.CLASSIC.id
+        )
+        val settings = AppSettings(geminiKeysRaw = "gem-k1", allowTtsEngineFallback = false)
+
+        val geminiCalls = AtomicInteger(0)
+        val naraCalls = AtomicInteger(0)
+
+        var thrown: Throwable? = null
+        try {
+            TtsOrchestrator.synthesizeParallelClassicInternal(
+                ttsDir = ttsDir,
+                initialEngine = TtsEngineType.EDGE_TTS,
+                allSegments = listOf(seg),
+                activeIndices = listOf(0),
+                config = config,
+                settings = settings,
+                workers = 2,
+                installedNaraVoicesProvider = { setOf("shoon") },
+                edgeSynthFn = { _, _, _, _ -> throw SocketException("Connection reset") },
+                geminiSynthFn = { _, _, wav ->
+                    geminiCalls.incrementAndGet()
+                    AudioPcmDsp.writeWavMono(samplePcm, 24_000, wav)
+                },
+                naraSynthFn = { _, _, wav ->
+                    naraCalls.incrementAndGet()
+                    AudioPcmDsp.writeWavMono(samplePcm, 24_000, wav)
+                },
+                onSegmentReady = {},
+                onProgress = { _, _ -> }
+            )
+        } catch (t: Throwable) {
+            thrown = t
+        }
+
+        assertTrue("Expected failure in strict standalone mode", thrown != null)
+        assertEquals(0, geminiCalls.get())
+        assertEquals(0, naraCalls.get())
+    }
+
+    @Test
+    fun edgeTtsTransientFailureInvokesCallbackAndRecovers() = runBlocking {
+        val transientCallbacks = AtomicInteger(0)
+        var attempts = 0
+        val res = EdgeTtsClient.synthesizeBytesInternal(
+            text = "မင်္ဂလာပါ",
+            voiceName = "my-MM-NilarNeural",
+            ratePercent = 0,
+            pitchHz = 0,
+            enableWordBoundary = false,
+            attemptOnceFn = { _, _, _, _, _ ->
+                attempts++
+                if (attempts < 3) throw SocketException("Connection reset")
+                EdgeSynthesisResult(byteArrayOf(1, 2, 3, 4), emptyList())
+            },
+            delayFn = {},
+            pauseAwaitFn = {},
+            evictPoolsFn = {},
+            onTransientFailure = { transientCallbacks.incrementAndGet() }
+        )
+
+        assertEquals(3, attempts)
+        assertEquals(2, transientCallbacks.get())
+        assertEquals(4, res.audioBytes.size)
     }
 }

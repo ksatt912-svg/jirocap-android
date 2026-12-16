@@ -29,6 +29,7 @@ data class AppSettings(
     val voxCpmEndpointUrl: String = "",
     val voxCpmTimesteps: Int = 14,
     val defaultTtsEngine: String = TtsEngineType.EDGE_TTS.id,
+    val allowTtsEngineFallback: Boolean = false,
     val darkTheme: Boolean = true,
     val uiLanguage: String = "MY", // MY | EN
     val defaultExportResolution: String = ExportResolution.HD_720P.id,
@@ -64,6 +65,7 @@ class SettingsStore(private val context: Context) {
         val VOXCPM_URL = stringPreferencesKey("voxcpm_endpoint_url")
         val VOXCPM_STEPS = intPreferencesKey("voxcpm_timesteps")
         val DEFAULT_TTS = stringPreferencesKey("default_tts_engine")
+        val ALLOW_TTS_FALLBACK = booleanPreferencesKey("allow_tts_engine_fallback")
         val DARK_THEME = booleanPreferencesKey("dark_theme")
         val UI_LANG = stringPreferencesKey("ui_language")
         val EXPORT_RES = stringPreferencesKey("default_export_resolution")
@@ -95,6 +97,7 @@ class SettingsStore(private val context: Context) {
             voxCpmEndpointUrl = p[Keys.VOXCPM_URL].orEmpty(),
             voxCpmTimesteps = p[Keys.VOXCPM_STEPS] ?: 14,
             defaultTtsEngine = p[Keys.DEFAULT_TTS] ?: TtsEngineType.EDGE_TTS.id,
+            allowTtsEngineFallback = p[Keys.ALLOW_TTS_FALLBACK] ?: false,
             darkTheme = p[Keys.DARK_THEME] ?: true,
             uiLanguage = p[Keys.UI_LANG] ?: "MY",
             defaultExportResolution = p[Keys.EXPORT_RES] ?: ExportResolution.HD_720P.id,
@@ -120,6 +123,7 @@ class SettingsStore(private val context: Context) {
             p[Keys.VOXCPM_URL] = next.voxCpmEndpointUrl
             p[Keys.VOXCPM_STEPS] = next.voxCpmTimesteps
             p[Keys.DEFAULT_TTS] = next.defaultTtsEngine
+            p[Keys.ALLOW_TTS_FALLBACK] = next.allowTtsEngineFallback
             p[Keys.DARK_THEME] = next.darkTheme
             p[Keys.UI_LANG] = next.uiLanguage
             p[Keys.EXPORT_RES] = next.defaultExportResolution

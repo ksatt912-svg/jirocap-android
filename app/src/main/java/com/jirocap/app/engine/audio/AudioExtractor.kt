@@ -32,7 +32,8 @@ object AudioExtractor {
         targetSampleRate: Int = 24_000,
         startMs: Long = 0L,
         endMs: Long = Long.MAX_VALUE,
-        attenuateVocals: Boolean = false
+        attenuateVocals: Boolean = false,
+        allowEmptySilenceFallback: Boolean = true
     ): File = withContext(Dispatchers.IO) {
         outputWav.parentFile?.mkdirs()
         HttpClientProvider.writeToFileAtomically(outputWav) { tmpWav ->
@@ -42,7 +43,8 @@ object AudioExtractor {
                 targetSampleRate = targetSampleRate,
                 startMs = startMs,
                 endMs = endMs,
-                attenuateVocals = attenuateVocals
+                attenuateVocals = attenuateVocals,
+                allowEmptySilenceFallback = allowEmptySilenceFallback
             )
         }
         outputWav
@@ -54,7 +56,8 @@ object AudioExtractor {
         targetSampleRate: Int,
         startMs: Long,
         endMs: Long,
-        attenuateVocals: Boolean
+        attenuateVocals: Boolean,
+        allowEmptySilenceFallback: Boolean
     ) {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
@@ -80,6 +83,9 @@ object AudioExtractor {
                 }
             }
             if (audioTrack < 0 || codec == null) {
+                if (!allowEmptySilenceFallback) {
+                    error("Audio decode failed: no audio track in ${inputFile.name}")
+                }
                 AudioPcmDsp.writeWavMono(ShortArray(targetSampleRate / 2), targetSampleRate, tmpWav)
                 return
             }
@@ -219,6 +225,9 @@ object AudioExtractor {
         }
 
         if (writtenBytes == 0L) {
+            if (!allowEmptySilenceFallback) {
+                error("Audio decode produced 0 PCM bytes from ${inputFile.name}")
+            }
             AudioPcmDsp.writeWavMono(ShortArray(targetSampleRate / 2), targetSampleRate, tmpWav)
         } else {
             AudioPcmDsp.patchWavHeader(tmpWav, writtenBytes, targetSampleRate, channels = 1)
@@ -343,7 +352,7 @@ object AudioExtractor {
                     inputFile.copyTo(tempWav, overwrite = true)
                 }
             } else {
-                decodeAudioToMonoWavRaw(inputFile, tempWav, targetSampleRate, startMs, endMs, attenuateVocals = false)
+                decodeAudioToMonoWavRaw(inputFile, tempWav, targetSampleRate, startMs, endMs, attenuateVocals = false, allowEmptySilenceFallback = true)
             }
             val hdr = AudioPcmDsp.readWavHeader(tempWav) ?: error("Invalid source WAV for AAC encode")
             val sr = hdr.sampleRate.coerceAtLeast(8_000)

@@ -441,7 +441,18 @@ class PipelineOrchestrator(
                         report(2, "Translating dubbing dialogue ${bIdx + 1}/${batches.size}...", 35 + (bIdx * 50) / batches.size)
                         val prompt = LlmPromptBuilder.buildDubbingTranslationPrompt(batch, cast, project.dubOutputLanguage)
                         val raw = LlmTranslationEngine.generateText(prompt, settings)
-                        val map = LlmTranslationEngine.parseIdTextItemsJson(raw)
+                        val map = LlmTranslationEngine.parseIdTextItemsJson(raw).toMutableMap()
+                        val missingDub = batch.filter { map[it.orderIndex].isNullOrBlank() && it.originalText.isNotBlank() }
+                        if (missingDub.isNotEmpty()) {
+                            DiagnosticsLogger.warn("Dubbing", "Batch ${bIdx + 1} omitted ${missingDub.size} line(s), repairing missing IDs...")
+                            runCatching {
+                                val retryPrompt = LlmPromptBuilder.buildDubbingTranslationPrompt(missingDub, cast, project.dubOutputLanguage)
+                                val retryMap = LlmTranslationEngine.parseIdTextItemsJson(
+                                    LlmTranslationEngine.generateText(retryPrompt, settings)
+                                )
+                                retryMap.forEach { (k, v) -> if (v.isNotBlank()) map[k] = v }
+                            }
+                        }
                         val flaggedForRepair = mutableListOf<Pair<SegmentEntity, List<String>>>()
                         val batchUpdatedIndices = mutableListOf<Int>()
 
@@ -504,7 +515,9 @@ class PipelineOrchestrator(
                         availableVoices = engineVoices,
                         unsureFallbackVoiceId = engineFallback,
                         splitVoices = project.dubSplitVoices,
-                        singleVoiceId = renderCfg.ttsVoiceId.ifBlank { engineFallback }
+                        singleVoiceId = renderCfg.ttsVoiceId.ifBlank { engineFallback },
+                        preferredMaleVoiceId = project.dubMaleVoiceId,
+                        preferredFemaleVoiceId = project.dubFemaleVoiceId
                     )
                     db.segmentDao().upsertAll(mapped.updatedSegments)
                     db.projectDao().update(
@@ -568,7 +581,18 @@ class PipelineOrchestrator(
                         val after = existingSegments.filter { it.orderIndex > batch.last().orderIndex }.take(3)
                         val prompt = LlmPromptBuilder.buildRecapTranslatePrompt(batch, before, after, contextMemory, config)
                         val raw = LlmTranslationEngine.generateText(prompt, settings)
-                        var translatedMap = LlmTranslationEngine.parseIdTextItemsJson(raw)
+                        var translatedMap = LlmTranslationEngine.parseIdTextItemsJson(raw).toMutableMap()
+                        val missingRecap = batch.filter { translatedMap[it.orderIndex].isNullOrBlank() && it.originalText.isNotBlank() }
+                        if (missingRecap.isNotEmpty()) {
+                            DiagnosticsLogger.warn("Recap", "Batch ${bIdx + 1} omitted ${missingRecap.size} line(s), repairing missing IDs...")
+                            runCatching {
+                                val retryPrompt = LlmPromptBuilder.buildRecapTranslatePrompt(missingRecap, before, after, contextMemory, config)
+                                val retryMap = LlmTranslationEngine.parseIdTextItemsJson(
+                                    LlmTranslationEngine.generateText(retryPrompt, settings)
+                                )
+                                retryMap.forEach { (k, v) -> if (v.isNotBlank()) translatedMap[k] = v }
+                            }
+                        }
 
                         // Run local Burmese grammar auditor so banned endings / literary forms trigger repair
                         val grammarFlagged = mutableListOf<String>()
@@ -650,13 +674,35 @@ class PipelineOrchestrator(
             val renderCfg = db.renderConfigDao().getByProject(projectId) ?: RenderConfigEntity(projectId)
             val settings = settingsStore.getSnapshot()
             val profiles = db.voiceProfileDao().getAll().ifEmpty { TtsOrchestrator.defaultVoiceCatalog() }
+            val preparedSegments = if (project.mode() == WorkflowMode.DUBBING && segments.isNotEmpty()) {
+                val engineVoices = profiles.filter { it.engineId == renderCfg.ttsEngineId }.ifEmpty { profiles }
+                val fallback = engineVoices.firstOrNull { it.voiceCode == project.dubUnsureVoiceId }?.voiceCode
+                    ?: engineVoices.firstOrNull { it.voiceCode == renderCfg.ttsVoiceId }?.voiceCode
+                    ?: engineVoices.firstOrNull()?.voiceCode
+                    ?: renderCfg.ttsVoiceId
+                val cast = StoryMemoryBridge.parseCast(project.castRegistryJson)
+                val mapped = DubbingStudioEngine.assignCastVoices(
+                    segments = segments,
+                    cast = cast,
+                    availableVoices = engineVoices,
+                    unsureFallbackVoiceId = fallback,
+                    splitVoices = project.dubSplitVoices,
+                    singleVoiceId = renderCfg.ttsVoiceId.ifBlank { fallback },
+                    preferredMaleVoiceId = project.dubMaleVoiceId,
+                    preferredFemaleVoiceId = project.dubFemaleVoiceId
+                )
+                db.segmentDao().upsertAll(mapped.updatedSegments)
+                mapped.updatedSegments
+            } else {
+                segments
+            }
 
             PipelineCheckpointStore.update(dir) { it.copy(stage = ProjectPipelineCheckpoint.STAGE_TTS) }
 
             val updated = TtsOrchestrator.synthesizeProjectSegments(
                 context = context,
                 projectDir = dir,
-                segments = segments,
+                segments = preparedSegments,
                 renderConfig = renderCfg,
                 settings = settings,
                 voiceProfiles = profiles,

@@ -376,6 +376,8 @@ data class ProjectEntity(
     val dubOutputLanguage: String = "Burmese",
     val dubSplitVoices: Boolean = true,
     val dubUnsureVoiceId: String = "my-MM-NilarNeural",
+    val dubMaleVoiceId: String = "",
+    val dubFemaleVoiceId: String = "",
     val castRegistryJson: String = "[]",
     val continuityLedgerJson: String = "[]",
     val contextMemoryJson: String = "{}",

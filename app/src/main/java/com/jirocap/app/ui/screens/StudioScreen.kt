@@ -66,6 +66,7 @@ import com.jirocap.app.data.local.TellingStyleMode
 import com.jirocap.app.data.local.TtsEngineType
 import com.jirocap.app.data.local.VoiceProfileEntity
 import com.jirocap.app.data.local.WorkflowMode
+import com.jirocap.app.engine.ai.DubbingStudioEngine
 import com.jirocap.app.engine.ai.OcrScriptLanguage
 import com.jirocap.app.engine.ai.StoryMemoryBridge
 import com.jirocap.app.engine.tts.TtsOrchestrator
@@ -462,6 +463,7 @@ fun StudioScreen(
                 voxServerUrl = settings.voxCpmEndpointUrl,
                 previewState = previewState,
                 isBusy = progress.isRunning,
+                onUpdateProject = { viewModel.updateActiveProject(it) },
                 onUpdateConfig = { viewModel.updateActiveRenderConfig(it) },
                 onPreviewVoice = { profile -> viewModel.previewVoice(profile, cfg.ttsRatePercent, cfg.ttsPitchHz) },
                 onPlayVoxRef = { profile -> viewModel.playVoxReferenceClip(profile) },
@@ -739,15 +741,42 @@ private fun Step3ScriptPanel(
                     modifier = Modifier.fillMaxWidth()
                 )
             } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(JiroStrings.pick(lang, "ကျား/မ အသံခွဲမည် (Voice Timbre)", "Split Male/Female Voices"))
-                    Switch(
-                        checked = project.dubSplitVoices,
-                        onCheckedChange = { onUpdateProject { p -> p.copy(dubSplitVoices = it) } }
+                Text(
+                    JiroStrings.pick(lang, "Dubbing အသံအရေအတွက် (Speaker Mode)", "Dubbing Speaker Mode"),
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    FilterChip(
+                        selected = !project.dubSplitVoices,
+                        onClick = { onUpdateProject { p -> p.copy(dubSplitVoices = false) } },
+                        label = { Text(JiroStrings.pick(lang, "1 Speaker (တစ်သံတည်း)", "1 Speaker (Single)")) }
+                    )
+                    FilterChip(
+                        selected = project.dubSplitVoices,
+                        onClick = { onUpdateProject { p -> p.copy(dubSplitVoices = true) } },
+                        label = { Text(JiroStrings.pick(lang, "2 Speakers (ကျား/မ ၂ သံခွဲ)", "2 Speakers (Male/Female)")) }
+                    )
+                }
+                if (segments.isNotEmpty()) {
+                    val mCount = segments.count { it.speakerGender.equals("male", true) }
+                    val fCount = segments.count { it.speakerGender.equals("female", true) }
+                    val uCount = segments.size - mCount - fCount
+                    Text(
+                        text = if (project.dubSplitVoices) {
+                            JiroStrings.pick(
+                                lang,
+                                "ကျား: $mCount ကြောင်း · မ: $fCount ကြောင်း · Unsure: $uCount ကြောင်း (စာကြောင်းပေါ်က ကျား/မ ခလုတ်ကို နှိပ်ပြင်နိုင်)",
+                                "Male: $mCount · Female: $fCount · Unsure: $uCount (tap M/F badge on any line to override)"
+                            )
+                        } else {
+                            JiroStrings.pick(
+                                lang,
+                                "1 Speaker Mode: စာကြောင်း ${segments.size} ကြောင်းလုံးကို Step 4 မှ ရွေးထားသည့် အသံတစ်သံတည်းဖြင့် ထုတ်ပေးမည်။",
+                                "1 Speaker Mode: All ${segments.size} lines will use the single voice chosen in Step 4."
+                            )
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
@@ -804,13 +833,45 @@ private fun Step3ScriptPanel(
                         .clickable { onJumpVideo(seg.startMs) }
                 ) {
                     Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = "#${seg.orderIndex + 1} · ${seg.startMs / 1000.0}s - ${seg.endMs / 1000.0}s" +
-                                if (seg.speakerId.isNotBlank()) " · ${seg.speakerId} (${seg.speakerGender})" else "" +
-                                if (seg.isSkipped) " · [SKIPPED]" else "",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "#${seg.orderIndex + 1} · ${seg.startMs / 1000.0}s - ${seg.endMs / 1000.0}s" +
+                                    (if (seg.speakerId.isNotBlank()) " · ${seg.speakerId}" else "") +
+                                    (if (seg.isSkipped) " · [SKIPPED]" else ""),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (project.mode() == WorkflowMode.DUBBING && project.dubSplitVoices) {
+                                val nextGender = when (seg.speakerGender.lowercase()) {
+                                    "male" -> "female"
+                                    "female" -> "unsure"
+                                    else -> "male"
+                                }
+                                val badgeLabel = when (seg.speakerGender.lowercase()) {
+                                    "male" -> JiroStrings.pick(lang, "♂ ကျား", "♂ Male")
+                                    "female" -> JiroStrings.pick(lang, "♀ မ", "♀ Female")
+                                    else -> "? Unsure"
+                                }
+                                FilterChip(
+                                    selected = seg.speakerGender.equals("male", true) || seg.speakerGender.equals("female", true),
+                                    onClick = {
+                                        onUpdateSegment(
+                                            seg.copy(
+                                                speakerGender = nextGender,
+                                                ttsAudioPath = null,
+                                                ttsDurationMs = 0L
+                                            )
+                                        )
+                                    },
+                                    label = { Text(badgeLabel, style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
                         if (seg.originalText.isNotBlank()) {
                             Text(seg.originalText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
@@ -852,6 +913,7 @@ private fun Step4VoicePanel(
     voxServerUrl: String,
     previewState: VoicePreviewUiState,
     isBusy: Boolean,
+    onUpdateProject: ((ProjectEntity) -> ProjectEntity) -> Unit,
     onUpdateConfig: ((RenderConfigEntity) -> RenderConfigEntity) -> Unit,
     onPreviewVoice: (VoiceProfileEntity) -> Unit,
     onPlayVoxRef: (VoiceProfileEntity) -> Unit,
@@ -861,9 +923,12 @@ private fun Step4VoicePanel(
     onNext: () -> Unit
 ) {
     val activeEngine = TtsEngineType.fromId(renderConfig.ttsEngineId)
+    val isTwoSpeakerDub = project.mode() == WorkflowMode.DUBBING && project.dubSplitVoices
     val effectiveFlow = TtsOrchestrator.resolveEffectiveFlowMode(
-        activeEngine,
-        SynthesisFlowMode.fromId(renderConfig.synthesisFlowModeId)
+        engine = activeEngine,
+        requested = SynthesisFlowMode.fromId(renderConfig.synthesisFlowModeId),
+        workflowMode = project.mode(),
+        hasMultipleVoices = isTwoSpeakerDub
     )
     val filteredVoices = voices.filter { it.engineId == activeEngine.id }
 
@@ -880,7 +945,12 @@ private fun Step4VoicePanel(
                                 it.copy(
                                     ttsEngineId = eng.id,
                                     ttsVoiceId = defaultVoice.ifBlank { it.ttsVoiceId },
-                                    synthesisFlowModeId = TtsOrchestrator.resolveEffectiveFlowMode(eng, SynthesisFlowMode.fromId(it.synthesisFlowModeId)).id
+                                    synthesisFlowModeId = TtsOrchestrator.resolveEffectiveFlowMode(
+                                        engine = eng,
+                                        requested = SynthesisFlowMode.fromId(it.synthesisFlowModeId),
+                                        workflowMode = project.mode(),
+                                        hasMultipleVoices = isTwoSpeakerDub
+                                    ).id
                                 )
                             }
                         },
@@ -889,12 +959,32 @@ private fun Step4VoicePanel(
                 }
             }
 
-            // Classic vs Flow toggle (Enabled for ALL 4 TTS engines on single-voice narration!)
+            if (project.mode() == WorkflowMode.DUBBING) {
+                Text(
+                    JiroStrings.pick(lang, "Dubbing Speaker ရွေးချယ်မှု (1 vs 2 Speakers)", "Dubbing Speakers (1 vs 2)"),
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = !project.dubSplitVoices,
+                        onClick = { onUpdateProject { p -> p.copy(dubSplitVoices = false) } },
+                        label = { Text(JiroStrings.pick(lang, "1 Speaker (တစ်သံတည်း)", "1 Speaker")) }
+                    )
+                    FilterChip(
+                        selected = project.dubSplitVoices,
+                        onClick = { onUpdateProject { p -> p.copy(dubSplitVoices = true) } },
+                        label = { Text(JiroStrings.pick(lang, "2 Speakers (ကျား/မ ၂ သံ)", "2 Speakers (M/F)")) }
+                    )
+                }
+            }
+
+            // Classic vs Flow toggle (Enabled for single-voice narration/1-speaker dub; Classic forced on 2-speaker Dubbing)
             Text(JiroStrings.pick(lang, "အသံထုတ်ပုံ (Classic vs Flow)", "Synthesis Mode (Classic vs Flow)"), fontWeight = FontWeight.SemiBold)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SynthesisFlowMode.entries.forEach { fm ->
                     FilterChip(
                         selected = effectiveFlow == fm,
+                        enabled = !(isTwoSpeakerDub && fm == SynthesisFlowMode.FLOW),
                         onClick = { onUpdateConfig { it.copy(synthesisFlowModeId = fm.id) } },
                         label = { Text(JiroStrings.pick(lang, fm.labelMm, fm.labelEn)) }
                     )
@@ -903,15 +993,17 @@ private fun Step4VoicePanel(
             Text(
                 JiroStrings.pick(
                     lang,
-                    if (effectiveFlow == SynthesisFlowMode.FLOW) {
-                        "Flow ဖွင့်ထားသည်: Edge, Nara, VoxCPM2, Gemini အားလုံး စာပိုဒ်လိုက် တစ်ဆက်တည်း ပြောဟန်ချောချော ထုတ်ပေးမည်။"
-                    } else {
-                        "Classic: တစ်ကြောင်းချင်းစီ သီးသန့်ထုတ်ပေးမည်။"
+                    when {
+                        isTwoSpeakerDub -> "2 Speakers Dubbing မှာ ကျား/မ အသံမရောအောင် Classic (တစ်ကြောင်းချင်း) သုံးပေးပါမည်။"
+                        effectiveFlow == SynthesisFlowMode.FLOW ->
+                            "Flow ဖွင့်ထားသည်: Edge, Nara, VoxCPM2, Gemini အားလုံး စာပိုဒ်လိုက် တစ်ဆက်တည်း ပြောဟန်ချောချော ထုတ်ပေးမည်။"
+                        else -> "Classic: တစ်ကြောင်းချင်းစီ သီးသန့်ထုတ်ပေးမည်။"
                     },
-                    if (effectiveFlow == SynthesisFlowMode.FLOW) {
-                        "Flow enabled: Continuous paragraph synthesis across Edge, Nara, VoxCPM2, and Gemini TTS."
-                    } else {
-                        "Classic: Synthesizes each line individually."
+                    when {
+                        isTwoSpeakerDub -> "2-Speaker Dubbing uses Classic (line-by-line) so Male & Female voices stay cleanly separated."
+                        effectiveFlow == SynthesisFlowMode.FLOW ->
+                            "Flow enabled: Continuous paragraph synthesis across Edge, Nara, VoxCPM2, and Gemini TTS."
+                        else -> "Classic: Synthesizes each line individually."
                     }
                 ),
                 style = MaterialTheme.typography.bodySmall,
@@ -919,73 +1011,137 @@ private fun Step4VoicePanel(
             )
 
             if (filteredVoices.isNotEmpty()) {
-                val selectedProfile = filteredVoices.firstOrNull { it.voiceCode == renderConfig.ttsVoiceId }
-                    ?: filteredVoices.first()
-                val sampleKey = VoicePreviewManager.sampleKey(selectedProfile.id)
-                val refKey = VoicePreviewManager.refKey(selectedProfile.id)
-                val isSampleLoading = previewState.activeKey == sampleKey && previewState.phase == VoicePreviewPhase.LOADING
-                val isSamplePlaying = previewState.activeKey == sampleKey && previewState.phase == VoicePreviewPhase.PLAYING
-                val isRefPlaying = previewState.activeKey == refKey && previewState.phase == VoicePreviewPhase.PLAYING
+                if (isTwoSpeakerDub) {
+                    val (resolvedMale, resolvedFemale) = DubbingStudioEngine.resolvePreferredGenderVoices(
+                        availableVoices = filteredVoices,
+                        preferredMaleVoiceId = project.dubMaleVoiceId,
+                        preferredFemaleVoiceId = project.dubFemaleVoiceId,
+                        unsureFallbackVoiceId = renderConfig.ttsVoiceId
+                    )
+                    val maleChoices = filteredVoices.filter { it.gender.equals("male", true) }.ifEmpty { filteredVoices }
+                    val femaleChoices = filteredVoices.filter { it.gender.equals("female", true) }.ifEmpty { filteredVoices }
 
-                Text(JiroStrings.pick(lang, "အသံ ရွေးပါ", "Select Voice"), fontWeight = FontWeight.SemiBold)
-                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    filteredVoices.forEach { v ->
-                        FilterChip(
-                            selected = renderConfig.ttsVoiceId == v.voiceCode,
-                            onClick = { onUpdateConfig { it.copy(ttsVoiceId = v.voiceCode) } },
-                            label = { Text(v.displayName) }
-                        )
-                    }
-                }
-
-                // Live ▶ Preview / ⏹ Stop audition bar right inside Step 4
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            if (isSampleLoading || isSamplePlaying) onStopPreview() else onPreviewVoice(selectedProfile)
-                        },
-                        enabled = activeEngine != TtsEngineType.VOXCPM2 || voxServerUrl.isNotBlank(),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        when {
-                            isSampleLoading -> CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                            isSamplePlaying -> Icon(Icons.Default.Stop, contentDescription = "Stop", modifier = Modifier.size(16.dp))
-                            else -> Icon(Icons.Default.PlayArrow, contentDescription = "Preview", modifier = Modifier.size(16.dp))
-                        }
-                        Spacer(Modifier.size(6.dp))
-                        Text(
-                            JiroStrings.pick(
-                                lang,
-                                if (isSamplePlaying) "⏹ ရပ်မည်" else if (activeEngine == TtsEngineType.VOXCPM2) "▶ Clone စမ်းနားထောင်" else "▶ အသံစမ်းနားထောင်",
-                                if (isSamplePlaying) "⏹ Stop Preview" else if (activeEngine == TtsEngineType.VOXCPM2) "▶ Preview Clone" else "▶ Preview Voice"
+                    Text(JiroStrings.pick(lang, "♂ ကျားအသံ ရွေးပါ (Male Speaker)", "♂ Male Voice"), fontWeight = FontWeight.SemiBold)
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        maleChoices.forEach { v ->
+                            FilterChip(
+                                selected = resolvedMale == v.voiceCode,
+                                onClick = { onUpdateProject { p -> p.copy(dubMaleVoiceId = v.voiceCode) } },
+                                label = { Text(v.displayName) }
                             )
-                        )
+                        }
                     }
-                    if (activeEngine == TtsEngineType.VOXCPM2) {
+
+                    Text(JiroStrings.pick(lang, "♀ မအသံ ရွေးပါ (Female Speaker)", "♀ Female Voice"), fontWeight = FontWeight.SemiBold)
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        femaleChoices.forEach { v ->
+                            FilterChip(
+                                selected = resolvedFemale == v.voiceCode,
+                                onClick = { onUpdateProject { p -> p.copy(dubFemaleVoiceId = v.voiceCode) } },
+                                label = { Text(v.displayName) }
+                            )
+                        }
+                    }
+
+                    val maleProfile = filteredVoices.firstOrNull { it.voiceCode == resolvedMale } ?: filteredVoices.first()
+                    val femaleProfile = filteredVoices.firstOrNull { it.voiceCode == resolvedFemale } ?: filteredVoices.first()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val mKey = VoicePreviewManager.sampleKey(maleProfile.id)
+                        val mBusy = previewState.activeKey == mKey && previewState.phase != VoicePreviewPhase.IDLE
                         OutlinedButton(
-                            onClick = { if (isRefPlaying) onStopPreview() else onPlayVoxRef(selectedProfile) },
+                            onClick = { if (mBusy) onStopPreview() else onPreviewVoice(maleProfile) },
                             modifier = Modifier.weight(1f)
                         ) {
-                            Icon(
-                                imageVector = if (isRefPlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(Modifier.size(4.dp))
-                            Text(JiroStrings.pick(lang, if (isRefPlaying) "⏹ Stop Ref" else "▶ Ref နားထောင်", if (isRefPlaying) "⏹ Stop Ref" else "▶ Play Ref"))
+                            Text(JiroStrings.pick(lang, if (mBusy) "⏹ ရပ်မည်" else "▶ ကျားအသံစမ်း", if (mBusy) "⏹ Stop" else "▶ Male"))
+                        }
+                        val fKey = VoicePreviewManager.sampleKey(femaleProfile.id)
+                        val fBusy = previewState.activeKey == fKey && previewState.phase != VoicePreviewPhase.IDLE
+                        OutlinedButton(
+                            onClick = { if (fBusy) onStopPreview() else onPreviewVoice(femaleProfile) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(JiroStrings.pick(lang, if (fBusy) "⏹ ရပ်မည်" else "▶ မအသံစမ်း", if (fBusy) "⏹ Stop" else "▶ Female"))
                         }
                     }
-                }
-                if (!previewState.message.isNullOrBlank()) {
-                    Text(
-                        text = previewState.message,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                    if (!previewState.message.isNullOrBlank()) {
+                        Text(
+                            text = previewState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                } else {
+                    val selectedProfile = filteredVoices.firstOrNull { it.voiceCode == renderConfig.ttsVoiceId }
+                        ?: filteredVoices.first()
+                    val sampleKey = VoicePreviewManager.sampleKey(selectedProfile.id)
+                    val refKey = VoicePreviewManager.refKey(selectedProfile.id)
+                    val isSampleLoading = previewState.activeKey == sampleKey && previewState.phase == VoicePreviewPhase.LOADING
+                    val isSamplePlaying = previewState.activeKey == sampleKey && previewState.phase == VoicePreviewPhase.PLAYING
+                    val isRefPlaying = previewState.activeKey == refKey && previewState.phase == VoicePreviewPhase.PLAYING
+
+                    Text(JiroStrings.pick(lang, "အသံ ရွေးပါ", "Select Voice"), fontWeight = FontWeight.SemiBold)
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        filteredVoices.forEach { v ->
+                            FilterChip(
+                                selected = renderConfig.ttsVoiceId == v.voiceCode,
+                                onClick = { onUpdateConfig { it.copy(ttsVoiceId = v.voiceCode) } },
+                                label = { Text(v.displayName) }
+                            )
+                        }
+                    }
+
+                    // Live ▶ Preview / ⏹ Stop audition bar right inside Step 4
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                if (isSampleLoading || isSamplePlaying) onStopPreview() else onPreviewVoice(selectedProfile)
+                            },
+                            enabled = activeEngine != TtsEngineType.VOXCPM2 || voxServerUrl.isNotBlank(),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            when {
+                                isSampleLoading -> CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                isSamplePlaying -> Icon(Icons.Default.Stop, contentDescription = "Stop", modifier = Modifier.size(16.dp))
+                                else -> Icon(Icons.Default.PlayArrow, contentDescription = "Preview", modifier = Modifier.size(16.dp))
+                            }
+                            Spacer(Modifier.size(6.dp))
+                            Text(
+                                JiroStrings.pick(
+                                    lang,
+                                    if (isSamplePlaying) "⏹ ရပ်မည်" else if (activeEngine == TtsEngineType.VOXCPM2) "▶ Clone စမ်းနားထောင်" else "▶ အသံစမ်းနားထောင်",
+                                    if (isSamplePlaying) "⏹ Stop Preview" else if (activeEngine == TtsEngineType.VOXCPM2) "▶ Preview Clone" else "▶ Preview Voice"
+                                )
+                            )
+                        }
+                        if (activeEngine == TtsEngineType.VOXCPM2) {
+                            OutlinedButton(
+                                onClick = { if (isRefPlaying) onStopPreview() else onPlayVoxRef(selectedProfile) },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = if (isRefPlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.size(4.dp))
+                                Text(JiroStrings.pick(lang, if (isRefPlaying) "⏹ Stop Ref" else "▶ Ref နားထောင်", if (isRefPlaying) "⏹ Stop Ref" else "▶ Play Ref"))
+                            }
+                        }
+                    }
+                    if (!previewState.message.isNullOrBlank()) {
+                        Text(
+                            text = previewState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                 }
             }
 

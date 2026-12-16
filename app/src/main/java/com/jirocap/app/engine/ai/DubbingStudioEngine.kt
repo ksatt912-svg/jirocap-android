@@ -54,9 +54,10 @@ object DubbingStudioEngine {
             appendLine("You hear the original soundtrack of part of a video (it may contain music and sound effects).")
             appendLine("Below are the spoken lines in this audio: each has an id, its time range from the start of THIS audio, and its words (speech recognition, may be imperfect).")
             appendLine("For each line decide who says it and whether that VOICE is male or female.")
+            appendLine("- Listen carefully for speaker changes between lines (turn-taking, questions/answers, pitch & vocal resonance). Do NOT merge different characters into a single 'Speaker 1'.")
             appendLine("- Judge the voice itself (timbre, resonance), not pitch alone: a man shouting, screaming, begging or crying is still male; a woman with a low voice is still female.")
             appendLine("- Use the story to help (names, 'I am your son', 'Mom', who answers whom), but the voice you hear decides.")
-            appendLine("- If no clear voice is heard in that time range, or you cannot tell, answer 'unsure'.")
+            appendLine("- Only answer 'unsure' if no clear voice is audible; prefer 'male' or 'female' whenever discernible.")
         } else {
             appendLine("Analyze the chronological spoken lines below and assign consistent speaker names/roles and gender ('male' | 'female' | 'unsure').")
         }
@@ -98,7 +99,9 @@ object DubbingStudioEngine {
             if (!el.isJsonObject) return@forEach
             val o = el.asJsonObject
             val idRaw = o.get("id")?.takeIf { it.isJsonPrimitive }?.asString ?: return@forEach
-            val id = idRaw.trim().toIntOrNull() ?: return@forEach
+            val id = idRaw.trim().removeSurrounding("[", "]").toIntOrNull()
+                ?: idRaw.trim().toDoubleOrNull()?.toInt()
+                ?: return@forEach
             val speaker = o.get("speaker")?.takeIf { it.isJsonPrimitive }?.asString?.trim().orEmpty()
                 .ifBlank { "Speaker 1" }
             val gender = normalizeGender(o.get("gender")?.takeIf { it.isJsonPrimitive }?.asString)
@@ -275,13 +278,42 @@ object DubbingStudioEngine {
         }.getOrNull()
     }
 
+    fun resolvePreferredGenderVoices(
+        availableVoices: List<VoiceProfileEntity>,
+        preferredMaleVoiceId: String = "",
+        preferredFemaleVoiceId: String = "",
+        unsureFallbackVoiceId: String = ""
+    ): Pair<String, String> {
+        val safeFallback = availableVoices.firstOrNull { it.voiceCode == unsureFallbackVoiceId }?.voiceCode
+            ?: availableVoices.firstOrNull()?.voiceCode
+            ?: unsureFallbackVoiceId
+        val maleVoices = availableVoices.filter { it.gender.equals("male", true) }.ifEmpty { availableVoices }
+        val femaleVoices = availableVoices.filter { it.gender.equals("female", true) }.ifEmpty { availableVoices }
+
+        val chosenMale = preferredMaleVoiceId.takeIf { id ->
+            id.isNotBlank() && availableVoices.any { it.voiceCode == id }
+        } ?: maleVoices.firstOrNull {
+            it.voiceCode.startsWith("my-MM-", true) || it.voiceCode in setOf("ko-banyar", "htet-myat", "Puck", "Charon")
+        }?.voiceCode ?: maleVoices.firstOrNull()?.voiceCode ?: safeFallback
+
+        val chosenFemale = preferredFemaleVoiceId.takeIf { id ->
+            id.isNotBlank() && availableVoices.any { it.voiceCode == id }
+        } ?: femaleVoices.firstOrNull {
+            it.voiceCode.startsWith("my-MM-", true) || it.voiceCode in setOf("shoon", "thazin", "Kore", "Aoede")
+        }?.voiceCode ?: femaleVoices.firstOrNull()?.voiceCode ?: safeFallback
+
+        return chosenMale to chosenFemale
+    }
+
     fun assignCastVoices(
         segments: List<SegmentEntity>,
         cast: List<CastCharacter>,
         availableVoices: List<VoiceProfileEntity>,
         unsureFallbackVoiceId: String,
         splitVoices: Boolean = true,
-        singleVoiceId: String = unsureFallbackVoiceId
+        singleVoiceId: String = unsureFallbackVoiceId,
+        preferredMaleVoiceId: String = "",
+        preferredFemaleVoiceId: String = ""
     ): DubbingCastResult {
         val safeFallback = availableVoices.firstOrNull { it.voiceCode == unsureFallbackVoiceId }?.voiceCode
             ?: availableVoices.firstOrNull()?.voiceCode
@@ -295,29 +327,30 @@ object DubbingStudioEngine {
             return DubbingCastResult(updated, cast, voiceMap)
         }
 
-        val maleVoices = availableVoices.filter { it.gender.equals("male", true) }
-            .ifEmpty { availableVoices }
-        val femaleVoices = availableVoices.filter { it.gender.equals("female", true) }
-            .ifEmpty { availableVoices }
-        var maleIdx = 0
-        var femaleIdx = 0
+        val (resolvedMale, resolvedFemale) = resolvePreferredGenderVoices(
+            availableVoices = availableVoices,
+            preferredMaleVoiceId = preferredMaleVoiceId,
+            preferredFemaleVoiceId = preferredFemaleVoiceId,
+            unsureFallbackVoiceId = safeFallback
+        )
         val voiceMap = LinkedHashMap<String, String>()
 
         cast.forEach { c ->
             val gender = normalizeGender(c.gender)
             val picked = when (gender) {
-                "male" -> maleVoices.getOrNull(maleIdx++ % maleVoices.size.coerceAtLeast(1))?.voiceCode ?: safeFallback
-                "female" -> femaleVoices.getOrNull(femaleIdx++ % femaleVoices.size.coerceAtLeast(1))?.voiceCode ?: safeFallback
+                "male" -> resolvedMale
+                "female" -> resolvedFemale
                 else -> safeFallback
             }
             voiceMap[c.castId] = picked
         }
 
         val updated = segments.map { seg ->
-            val voice = voiceMap[seg.speakerId] ?: when (normalizeGender(seg.speakerGender)) {
-                "male" -> maleVoices.firstOrNull()?.voiceCode ?: safeFallback
-                "female" -> femaleVoices.firstOrNull()?.voiceCode ?: safeFallback
-                else -> safeFallback
+            val segGender = normalizeGender(seg.speakerGender)
+            val voice = when (segGender) {
+                "male" -> resolvedMale
+                "female" -> resolvedFemale
+                else -> voiceMap[seg.speakerId] ?: safeFallback
             }
             seg.copy(assignedVoiceId = voice)
         }

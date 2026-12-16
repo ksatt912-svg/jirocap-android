@@ -115,6 +115,10 @@ object HttpClientProvider {
             else -> defaultClient
         }
 
+    fun evictWebSocketPool() {
+        runCatching { webSocketClient.connectionPool.evictAll() }
+    }
+
     fun evictAllPools() {
         runCatching { defaultClient.connectionPool.evictAll() }
         runCatching { defaultHttp11Client.connectionPool.evictAll() }

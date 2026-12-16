@@ -19,8 +19,8 @@ import java.io.File
 import kotlin.math.max
 
 object TranscriptionEngine {
-    private const val MAX_GEMINI_AUDIO_BYTES = 6_500_000L
-    private const val GEMINI_AUDIO_WINDOW_MS = 180_000L // 3-min mono 16kHz WAV (~5.76 MB) trims heap spikes
+    private const val MAX_GEMINI_AUDIO_BYTES = 2_500_000L
+    private const val GEMINI_AUDIO_WINDOW_MS = 60_000L // 1-min mono 16kHz WAV (~1.92 MB) prevents output truncation & missed lines
     private const val MAX_GROQ_WAV_BYTES = 20_000_000L
     private const val GROQ_WAV_WINDOW_MS = 480_000L // 8-min mono 16kHz WAV (~15.36 MB) under Groq 25MB limit
     private val segmentLineFallbackRegex = Regex(
@@ -517,6 +517,35 @@ object TranscriptionEngine {
                             delayFn = delayFn
                         )
                         allSegments += chunkSegs
+
+                        // If Gemini output truncated mid-window (>18s left before window end), recover the tail
+                        val winDur = winEnd - winStart
+                        val lastRelEnd = ((chunkSegs.maxOfOrNull { it.endMs } ?: (offsetMs + winStart)) - offsetMs)
+                        if (winDur > 30_000L && chunkSegs.isNotEmpty() && winEnd - lastRelEnd > 18_000L) {
+                            val tailStart = (lastRelEnd - 1_000L).coerceAtLeast(winStart)
+                            val tailWav = File(audioFile.parentFile, ".transcribe_tail_${winIdx}.wav")
+                            try {
+                                HttpClientProvider.writeToFileAtomically(tailWav) { tmp ->
+                                    AudioPcmDsp.sliceWavFileMono(audioFile, tailStart, winEnd, tmp)
+                                }
+                                if (tailWav.exists() && tailWav.length() > 44L) {
+                                    val tailSegs = transcribeSingleAudioChunkWithGemini(
+                                        audioFile = tailWav,
+                                        projectId = projectId,
+                                        settings = settings,
+                                        offsetMs = offsetMs + tailStart,
+                                        geminiTextFn = geminiTextFn,
+                                        delayFn = delayFn
+                                    )
+                                    tailSegs.forEach { ts ->
+                                        val dup = allSegments.any { kotlin.math.abs(it.startMs - ts.startMs) < 900L }
+                                        if (!dup) allSegments += ts
+                                    }
+                                }
+                            } finally {
+                                runCatching { tailWav.delete() }
+                            }
+                        }
                     }
                 } finally {
                     runCatching { tempWav.delete() }
@@ -547,8 +576,8 @@ object TranscriptionEngine {
         delayFn: suspend (Long) -> Unit
     ): List<SegmentEntity> {
         val prompt = """
-            Transcribe every spoken word of the attached audio verbatim in its original language.
-            Escape all double quotes inside text strings as \" and keep JSON strictly valid.
+            Transcribe EVERY SINGLE spoken line of the attached audio verbatim in its original language without skipping or summarizing.
+            Include short reactions/replies too. Escape all double quotes inside text strings as \" and keep JSON strictly valid.
             Return JSON ONLY: {"segments":[{"start":0.0,"end":3.2,"text":"..."}]} measured from the start of THIS audio file.
         """.trimIndent()
         val mime = when (audioFile.extension.lowercase()) {

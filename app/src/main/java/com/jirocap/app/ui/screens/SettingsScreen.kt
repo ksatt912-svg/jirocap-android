@@ -487,6 +487,39 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            JiroStrings.pick(
+                                lang,
+                                "TTS Engine Auto-Fallback (အသံမရရင် တခြား Engine ပြောင်းသုံး)",
+                                "TTS Engine Auto-Fallback"
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            JiroStrings.pick(
+                                lang,
+                                "ပိတ်ထားရင် ရွေးထားတဲ့ TTS Engine တစ်မျိုးတည်း (သီးသန့်) ပဲ သုံးပါမည် (အသံမရောပါ)",
+                                "When OFF, each TTS engine stays strictly standalone with no cross-engine voice mixing"
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = draft.allowTtsEngineFallback,
+                        onCheckedChange = { v ->
+                            draft = draft.copy(allowTtsEngineFallback = v)
+                            onSaveSettings(draft)
+                        }
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Text(JiroStrings.pick(lang, "Dark Midnight Theme", "Dark Midnight Theme"))
                     Switch(
                         checked = draft.darkTheme,

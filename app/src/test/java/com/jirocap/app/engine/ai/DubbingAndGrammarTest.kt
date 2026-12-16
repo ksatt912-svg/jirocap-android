@@ -101,4 +101,45 @@ class DubbingAndGrammarTest {
         )
         assertTrue(singleVoice.updatedSegments.all { it.assignedVoiceId == "my-MM-NilarNeural" })
     }
+
+    @Test
+    fun resolvePreferredGenderVoicesPrefersBurmeseNativeAndExplicitPicks() {
+        val mixedVoices = listOf(
+            VoiceProfileEntity("edge_en_m", TtsEngineType.EDGE_TTS.id, "Andrew EN", "male", "en-US-AndrewMultilingualNeural"),
+            VoiceProfileEntity("edge_en_f", TtsEngineType.EDGE_TTS.id, "Ava EN", "female", "en-US-AvaMultilingualNeural"),
+            VoiceProfileEntity("edge_my_f", TtsEngineType.EDGE_TTS.id, "Nilar", "female", "my-MM-NilarNeural"),
+            VoiceProfileEntity("edge_my_m", TtsEngineType.EDGE_TTS.id, "Thiha", "male", "my-MM-ThihaNeural")
+        )
+
+        val (defaultMale, defaultFemale) = DubbingStudioEngine.resolvePreferredGenderVoices(
+            availableVoices = mixedVoices,
+            unsureFallbackVoiceId = "my-MM-NilarNeural"
+        )
+        assertEquals("my-MM-ThihaNeural", defaultMale)
+        assertEquals("my-MM-NilarNeural", defaultFemale)
+
+        val (explicitMale, explicitFemale) = DubbingStudioEngine.resolvePreferredGenderVoices(
+            availableVoices = mixedVoices,
+            preferredMaleVoiceId = "en-US-AndrewMultilingualNeural",
+            preferredFemaleVoiceId = "en-US-AvaMultilingualNeural",
+            unsureFallbackVoiceId = "my-MM-NilarNeural"
+        )
+        assertEquals("en-US-AndrewMultilingualNeural", explicitMale)
+        assertEquals("en-US-AvaMultilingualNeural", explicitFemale)
+    }
+
+    @Test
+    fun vocalAttenuationDspPreservesAmbienceInDualMonoAudio() {
+        val dualMono = ShortArray(2000) { i ->
+            val frame = i / 2
+            ((kotlin.math.sin(frame * 0.25) * 10_000.0).toInt()).toShort()
+        }
+        val attenuated = com.jirocap.app.engine.audio.VocalAttenuationDsp.attenuateStereoCenterVocals(
+            interleavedStereo = dualMono,
+            vocalSuppression = 0.85f
+        )
+        assertEquals(1000, attenuated.size)
+        val peak = attenuated.maxOf { kotlin.math.abs(it.toInt()) }
+        assertTrue("Dual-mono residual ambience must not collapse to silence (peak=$peak)", peak > 500)
+    }
 }
