@@ -112,7 +112,7 @@ class TitleBannerOverlay(
 
         val strokeColor = safeCfg.strokeColorHex.toInt()
         val hasOutline = Color.alpha(strokeColor) > 0
-        val strokeW = if (hasOutline) (textPx * 0.11f).coerceIn(2f, 7f) else 0f
+        val strokeW = if (hasOutline) (textPx * 0.14f).coerceIn(3f, 9f) else 0f
 
         val actualMaxLineW = (0 until probeLayout.lineCount)
             .maxOfOrNull { probeLayout.getLineWidth(it) }

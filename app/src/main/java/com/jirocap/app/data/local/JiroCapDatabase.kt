@@ -14,7 +14,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         RenderConfigEntity::class,
         VoiceProfileEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = true
 )
 abstract class JiroCapDatabase : RoomDatabase() {
@@ -40,6 +40,12 @@ abstract class JiroCapDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE render_configs ADD COLUMN antiHashFilterId TEXT NOT NULL DEFAULT 'subtle'")
+            }
+        }
+
         fun getInstance(context: Context): JiroCapDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -47,7 +53,7 @@ abstract class JiroCapDatabase : RoomDatabase() {
                     JiroCapDatabase::class.java,
                     "jirocap_studio.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }

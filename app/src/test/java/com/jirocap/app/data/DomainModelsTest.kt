@@ -1,5 +1,6 @@
 package com.jirocap.app.data
 
+import com.jirocap.app.data.local.AntiHashFilterMode
 import com.jirocap.app.data.local.DelogoBox
 import com.jirocap.app.data.local.DelogoMode
 import com.jirocap.app.data.local.FairUseConfig
@@ -66,5 +67,22 @@ class DomainModelsTest {
         assertEquals(4, parsed.size)
         assertEquals(DelogoMode.DELOGO, parsed[0].mode)
         assertEquals(DelogoMode.GAUSSIAN_BLUR, parsed[1].mode)
+    }
+
+    @Test
+    fun renderConfigAndTitleDefaultToCapCutYellowStrokeAndSubtleAntiHashFilter() {
+        val rc = RenderConfigEntity(projectId = "p_style")
+        assertEquals(0xFFF3FF53L, rc.subtitleTextColorHex)
+        assertEquals(0xFF000000L, rc.subtitleOutlineColorHex)
+        assertFalse(rc.subtitleBoxEnabled)
+        assertEquals(AntiHashFilterMode.SUBTLE.id, rc.antiHashFilterId)
+
+        val title = TitleOverlayConfig()
+        assertEquals(0xFFF3FF53L, title.textColorHex)
+        assertEquals(0xFF000000L, title.strokeColorHex)
+
+        assertEquals(AntiHashFilterMode.OFF, AntiHashFilterMode.fromId("off"))
+        assertEquals(AntiHashFilterMode.WARM_CINEMA, AntiHashFilterMode.fromId("warm"))
+        assertEquals(AntiHashFilterMode.SUBTLE, AntiHashFilterMode.fromId("unknown_id"))
     }
 }

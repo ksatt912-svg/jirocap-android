@@ -6,6 +6,7 @@ import androidx.media3.common.Effect
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.TextureOverlay
+import com.jirocap.app.data.local.AntiHashFilterMode
 import com.jirocap.app.data.local.ExportResolution
 import com.jirocap.app.data.local.FrameStyleMode
 import com.jirocap.app.data.local.RenderConfigEntity
@@ -54,6 +55,12 @@ object RenderEffectBuilder {
             freezeZoomEnd = freezeZoomEnd,
             clipDurationUs = clipDurationUs
         )
+
+        // 2b. Subtle pixel-hash breaking video filter (applied to video before glass border & crisp overlays)
+        val antiHashMode = AntiHashFilterMode.fromId(renderConfig.antiHashFilterId)
+        if (antiHashMode != AntiHashFilterMode.OFF) {
+            effects += AntiHashFilterGlEffect(antiHashMode)
+        }
 
         // 3. StudioMax 3-layer Living Glass Frame GPU shader (if glass style chosen)
         val frameStyle = FrameStyleMode.fromId(renderConfig.frameStyleId)

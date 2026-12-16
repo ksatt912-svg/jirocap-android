@@ -205,6 +205,84 @@ enum class DubAudioMixMode(val id: String, val labelMm: String, val labelEn: Str
     }
 }
 
+enum class AntiHashFilterMode(
+    val id: String,
+    val labelMm: String,
+    val labelEn: String,
+    val microScale: Float,
+    val contrast: Float,
+    val saturation: Float,
+    val brightness: Float,
+    val grain: Float,
+    val redShift: Float,
+    val greenShift: Float,
+    val blueShift: Float,
+    val curveMix: Float
+) {
+    OFF(
+        id = "off",
+        labelMm = "ပိတ် (Original)",
+        labelEn = "Off (Original)",
+        microScale = 1.0f,
+        contrast = 1.0f,
+        saturation = 1.0f,
+        brightness = 0.0f,
+        grain = 0.0f,
+        redShift = 0.0f,
+        greenShift = 0.0f,
+        blueShift = 0.0f,
+        curveMix = 0.0f
+    ),
+    SUBTLE(
+        id = "subtle",
+        labelMm = "နည်းနည်း (Pixel Hash ဖျက်)",
+        labelEn = "Subtle (Hash Break)",
+        microScale = 1.015f,
+        contrast = 1.035f,
+        saturation = 1.05f,
+        brightness = 0.008f,
+        grain = 0.0045f,
+        redShift = 0.006f,
+        greenShift = 0.001f,
+        blueShift = -0.005f,
+        curveMix = 0.14f
+    ),
+    CRISP_VIVID(
+        id = "vivid",
+        labelMm = "ကြည်တောက် (Vivid + Hash)",
+        labelEn = "Crisp Vivid (+ Hash)",
+        microScale = 1.024f,
+        contrast = 1.07f,
+        saturation = 1.11f,
+        brightness = 0.012f,
+        grain = 0.0065f,
+        redShift = 0.004f,
+        greenShift = 0.006f,
+        blueShift = 0.002f,
+        curveMix = 0.22f
+    ),
+    WARM_CINEMA(
+        id = "warm",
+        labelMm = "နွေးနွေးလေး (Warm + Hash)",
+        labelEn = "Warm Film (+ Hash)",
+        microScale = 1.022f,
+        contrast = 1.055f,
+        saturation = 1.08f,
+        brightness = 0.006f,
+        grain = 0.006f,
+        redShift = 0.018f,
+        greenShift = 0.005f,
+        blueShift = -0.015f,
+        curveMix = 0.20f
+    );
+
+    companion object {
+        fun fromId(raw: String?): AntiHashFilterMode =
+            entries.firstOrNull { it.id.equals(raw, ignoreCase = true) || it.name.equals(raw, ignoreCase = true) }
+                ?: SUBTLE
+    }
+}
+
 enum class SegmentStatus {
     PENDING,
     TRANSCRIBED,
@@ -263,8 +341,8 @@ data class TitleOverlayConfig(
     val fontName: String = "Padauk-Bold.ttf",
     val customFontPath: String? = null,
     val fontSizeSp: Float = 16f,
-    val textColorHex: Long = 0xFFFFFFFFL,
-    val strokeColorHex: Long = 0xFF0A1020L,
+    val textColorHex: Long = 0xFFF3FF53L,
+    val strokeColorHex: Long = 0xFF000000L,
     val bgColorHex: Long = 0xFF0F172AL,
     val bgOpacity: Float = 0.72f,
     val posX: Float = 0.5f,
@@ -482,12 +560,13 @@ data class RenderConfigEntity(
     val subtitleFontName: String = "Padauk-Bold.ttf",
     val subtitleCustomFontPath: String? = null,
     val subtitleFontSizeSp: Float = 20f,
-    val subtitleTextColorHex: Long = 0xFFFFFFFFL,
+    val subtitleTextColorHex: Long = 0xFFF3FF53L,
     val subtitleOutlineColorHex: Long = 0xFF000000L,
-    val subtitleBoxEnabled: Boolean = true,
+    val subtitleBoxEnabled: Boolean = false,
     val subtitleBoxColorHex: Long = 0xFF0A1020L,
     val subtitleBoxOpacity: Float = 0.65f,
     val subtitlePosY: Float = 0.86f,
+    val antiHashFilterId: String = AntiHashFilterMode.SUBTLE.id,
     val fairUseEnabled: Boolean = false,
     val fairUsePieceMs: Long = 1500L,
     val fairUseKeepPercent: Int = 55,

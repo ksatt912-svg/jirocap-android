@@ -1,6 +1,8 @@
 package com.jirocap.app.engine.video
 
+import com.jirocap.app.data.local.AntiHashFilterMode
 import com.jirocap.app.data.local.FairUseConfig
+import com.jirocap.app.data.local.RenderConfigEntity
 import com.jirocap.app.data.local.SegmentEntity
 import com.jirocap.app.data.local.WorkflowMode
 import com.jirocap.app.util.InsufficientStorageException
@@ -163,5 +165,22 @@ class RenderAndMergeHardeningTest {
             threwStorage = e.message.orEmpty().contains("Insufficient storage")
         }
         assertTrue(threwStorage)
+    }
+
+    @Test
+    fun renderEffectBuilderAttachesAntiHashFilterWhenEnabledAndSkipsWhenOff() {
+        val subtleCfg = RenderConfigEntity(projectId = "p1", antiHashFilterId = AntiHashFilterMode.SUBTLE.id)
+        val subtleEffects = RenderEffectBuilder.buildClipVideoEffects(subtleCfg, srcW = 1280, srcH = 720)
+        assertTrue(
+            "Expected AntiHashFilterGlEffect when SUBTLE mode is active",
+            subtleEffects.any { it is AntiHashFilterGlEffect }
+        )
+
+        val offCfg = subtleCfg.copy(antiHashFilterId = AntiHashFilterMode.OFF.id)
+        val offEffects = RenderEffectBuilder.buildClipVideoEffects(offCfg, srcW = 1280, srcH = 720)
+        assertFalse(
+            "Expected no AntiHashFilterGlEffect when OFF mode is selected",
+            offEffects.any { it is AntiHashFilterGlEffect }
+        )
     }
 }

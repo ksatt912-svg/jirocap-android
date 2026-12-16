@@ -44,6 +44,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.jirocap.app.data.local.AntiHashFilterMode
 import com.jirocap.app.data.local.AspectRatioMode
 import com.jirocap.app.data.local.DelogoBox
 import com.jirocap.app.data.local.DelogoMode
@@ -82,7 +83,7 @@ fun VisualFinishPanels(
         JiroStrings.pick(lang, "ခေါင်းစဉ် (Title)", "Title"),
         JiroStrings.pick(lang, "Logo (တံဆိပ်)", "Logo"),
         JiroStrings.pick(lang, "စာတန်း (Sub)", "Subtitle"),
-        JiroStrings.pick(lang, "Fair Use & Export", "Fair Use")
+        JiroStrings.pick(lang, "Filter & Export", "Filter & Export")
     )
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -481,16 +482,34 @@ private fun TitleBannerPanel(
         )
     }
 
-    Text(JiroStrings.pick(lang, "စာသားအရောင်", "Title Color"), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+    Text(JiroStrings.pick(lang, "စာသားအရောင် & Style", "Title Color & Style"), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+    FilterChip(
+        selected = t.textColorHex == 0xFFF3FF53L && t.strokeColorHex == 0xFF000000L,
+        onClick = { save(t.copy(textColorHex = 0xFFF3FF53L, strokeColorHex = 0xFF000000L, bgOpacity = 0f)) },
+        label = { Text(JiroStrings.pick(lang, "Aa CapCut အဝါ + ဘောင်မည်း", "Aa CapCut Yellow + Stroke")) }
+    )
     SubtitleColorSwatchRow(
         swatches = listOf(
+            0xFFF3FF53L to JiroStrings.pick(lang, "CapCut အဝါ", "CapCut Yellow"),
             0xFFFFFFFFL to JiroStrings.pick(lang, "အဖြူ", "White"),
-            0xFFFDE047L to JiroStrings.pick(lang, "အဝါ", "Yellow"),
+            0xFFFDE047L to JiroStrings.pick(lang, "အဝါနု", "Yellow"),
             0xFFFBBF24L to JiroStrings.pick(lang, "ရွှေရောင်", "Gold"),
             0xFF38BDF8L to JiroStrings.pick(lang, "မိုးပြာ", "Cyan")
         ),
         selectedHex = t.textColorHex,
         onSelect = { hex -> save(t.copy(textColorHex = hex)) }
+    )
+
+    Text(JiroStrings.pick(lang, "စာလုံးအနားသတ် (Outline)", "Outline Color"), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+    SubtitleColorSwatchRow(
+        swatches = listOf(
+            0xFF000000L to JiroStrings.pick(lang, "အမည်း", "Black"),
+            0xFF0A1020L to JiroStrings.pick(lang, "နက်ပြာ", "Navy"),
+            0xFFFFFFFFL to JiroStrings.pick(lang, "အဖြူ", "White"),
+            0x00000000L to JiroStrings.pick(lang, "မထည့်", "None")
+        ),
+        selectedHex = t.strokeColorHex,
+        onSelect = { hex -> save(t.copy(strokeColorHex = hex)) }
     )
 
     Text("${JiroStrings.pick(lang, "နောက်ခံ Box မြင်သာမှု", "Background Opacity")}: ${(t.bgOpacity * 100).roundToInt()}%")
@@ -602,8 +621,9 @@ private fun SubtitleStylePanel(
     onPickCustomFont: () -> Unit
 ) {
     val textColorSwatches = listOf(
+        0xFFF3FF53L to JiroStrings.pick(lang, "CapCut အဝါ", "CapCut Yellow"),
         0xFFFFFFFFL to JiroStrings.pick(lang, "အဖြူ", "White"),
-        0xFFFDE047L to JiroStrings.pick(lang, "အဝါ", "Yellow"),
+        0xFFFDE047L to JiroStrings.pick(lang, "အဝါနု", "Yellow"),
         0xFFFBBF24L to JiroStrings.pick(lang, "ရွှေရောင်", "Gold"),
         0xFF38BDF8L to JiroStrings.pick(lang, "မိုးပြာ", "Cyan"),
         0xFF4ADE80L to JiroStrings.pick(lang, "အစိမ်း", "Mint"),
@@ -655,9 +675,24 @@ private fun SubtitleStylePanel(
     }
 
     Text(
-        text = JiroStrings.pick(lang, "စာသားအရောင် (Text Color)", "Text Color"),
+        text = JiroStrings.pick(lang, "စာသားအရောင် (Text Color) & Preset", "Text Color & Preset"),
         style = MaterialTheme.typography.labelLarge,
         fontWeight = FontWeight.SemiBold
+    )
+    FilterChip(
+        selected = cfg.subtitleTextColorHex == 0xFFF3FF53L &&
+            cfg.subtitleOutlineColorHex == 0xFF000000L &&
+            !cfg.subtitleBoxEnabled,
+        onClick = {
+            onUpdateConfig {
+                it.copy(
+                    subtitleTextColorHex = 0xFFF3FF53L,
+                    subtitleOutlineColorHex = 0xFF000000L,
+                    subtitleBoxEnabled = false
+                )
+            }
+        },
+        label = { Text(JiroStrings.pick(lang, "Aa CapCut အဝါ + ဘောင်မည်း", "Aa CapCut Yellow + Black Stroke")) }
     )
     SubtitleColorSwatchRow(
         swatches = textColorSwatches,
@@ -861,6 +896,34 @@ private fun FairUseExportPanel(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+    }
+
+    Spacer(Modifier.height(4.dp))
+    val activeFilter = AntiHashFilterMode.fromId(cfg.antiHashFilterId)
+    Text(
+        JiroStrings.pick(lang, "မူရင်း Pixel Hash ဖျက် Filter (Anti-Hash)", "Pixel Hash Break Filter (Anti-Hash)"),
+        fontWeight = FontWeight.SemiBold
+    )
+    Text(
+        JiroStrings.pick(
+            lang,
+            "အနည်းငယ် scale (1.5%), tonal curve နဲ့ micro grain ထည့်ပြီး မူရင်း pixel fingerprint မတူအောင် ပြောင်းပေးပါသည်။",
+            "Applies subtle micro-overscan scale, tone curve, and LSB grain so exported frames break source pixel hashes without degrading quality."
+        ),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        AntiHashFilterMode.entries.forEach { f ->
+            FilterChip(
+                selected = activeFilter == f,
+                onClick = { onUpdateConfig { it.copy(antiHashFilterId = f.id) } },
+                label = { Text(JiroStrings.pick(lang, f.labelMm, f.labelEn)) }
+            )
+        }
     }
 
     Spacer(Modifier.height(4.dp))

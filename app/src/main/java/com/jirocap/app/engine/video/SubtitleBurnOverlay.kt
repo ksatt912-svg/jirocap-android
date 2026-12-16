@@ -169,7 +169,7 @@ class SubtitleBurnOverlay(
 
         val outlineColor = config.subtitleOutlineColorHex.toInt()
         val hasOutline = Color.alpha(outlineColor) > 0
-        val strokeW = if (hasOutline) (textPx * 0.13f).coerceIn(2.5f, 7.5f) else 0f
+        val strokeW = if (hasOutline) (textPx * 0.16f).coerceIn(3.5f, 10.5f) else 0f
 
         // Hug actual text line width tightly instead of drawing a full-screen slab
         val actualMaxLineW = (0 until probeLayout.lineCount)

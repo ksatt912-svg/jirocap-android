@@ -58,6 +58,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -81,6 +82,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
+import com.jirocap.app.data.local.AntiHashFilterMode
 import com.jirocap.app.data.local.AspectRatioMode
 import com.jirocap.app.data.local.DelogoBox
 import com.jirocap.app.data.local.FrameStyleMode
@@ -172,6 +174,7 @@ fun InteractivePreviewStage(
 
     val ratioMode = AspectRatioMode.fromId(renderConfig.aspectRatioId)
     val scaleMode = ScaleFitMode.fromId(renderConfig.scaleFitModeId)
+    val antiHashMode = AntiHashFilterMode.fromId(renderConfig.antiHashFilterId)
     val videoAspect = (decodedVideoW.toFloat() / decodedVideoH.coerceAtLeast(1).toFloat()).coerceIn(0.2f, 5.0f)
     val previewAspect = when (ratioMode) {
         AspectRatioMode.ORIGINAL -> videoAspect
@@ -342,8 +345,9 @@ fun InteractivePreviewStage(
                             }
                         }
                         .graphicsLayer {
-                            scaleX = draftZoom * if (renderConfig.mirrorVideoOnly) -1f else 1f
-                            scaleY = draftZoom
+                            val totalPreviewZoom = draftZoom * antiHashMode.microScale
+                            scaleX = totalPreviewZoom * if (renderConfig.mirrorVideoOnly) -1f else 1f
+                            scaleY = totalPreviewZoom
                             translationX = draftPanX * stageW
                             translationY = draftPanY * stageH
                         },
@@ -678,23 +682,40 @@ fun InteractivePreviewStage(
                                 }
                             }
                     ) {
-                        Text(
-                            text = combined,
-                            color = Color(persistedTitle.textColorHex.toInt()),
-                            style = TextStyle(
-                                fontFamily = titleFontFamily,
-                                fontSize = titleFontSp,
-                                lineHeight = titleFontSp * 1.26f,
-                                fontWeight = FontWeight.Bold,
-                                textAlign = titleTextAlign,
-                                shadow = Shadow(
-                                    color = Color(persistedTitle.strokeColorHex.toInt()).copy(alpha = 0.9f),
-                                    offset = Offset(0f, 1f),
-                                    blurRadius = 3f
-                                )
-                            ),
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                        val titleHasStroke = android.graphics.Color.alpha(persistedTitle.strokeColorHex.toInt()) > 0
+                        val baseTitleStyle = TextStyle(
+                            fontFamily = titleFontFamily,
+                            fontSize = titleFontSp,
+                            lineHeight = titleFontSp * 1.26f,
+                            fontWeight = FontWeight.Bold,
+                            textAlign = titleTextAlign
                         )
+                        Box(modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)) {
+                            if (titleHasStroke) {
+                                Text(
+                                    text = combined,
+                                    color = Color(persistedTitle.strokeColorHex.toInt()),
+                                    style = baseTitleStyle.copy(
+                                        drawStyle = Stroke(
+                                            width = (titleTextPx * 0.14f).coerceIn(2.5f, 7f),
+                                            join = StrokeJoin.Round,
+                                            cap = StrokeCap.Round
+                                        )
+                                    )
+                                )
+                            }
+                            Text(
+                                text = combined,
+                                color = Color(persistedTitle.textColorHex.toInt()),
+                                style = baseTitleStyle.copy(
+                                    shadow = Shadow(
+                                        color = Color(persistedTitle.strokeColorHex.toInt()).copy(alpha = 0.85f),
+                                        offset = Offset(0f, 1f),
+                                        blurRadius = 2.5f
+                                    )
+                                )
+                            )
+                        }
                     }
                 }
 
@@ -819,24 +840,42 @@ fun InteractivePreviewStage(
                                 }
                             }
                     ) {
-                        Text(
-                            text = previewSubText,
-                            color = Color(renderConfig.subtitleTextColorHex.toInt()),
-                            style = TextStyle(
-                                fontSize = previewFontSp,
-                                lineHeight = previewFontSp * 1.28f,
-                                fontWeight = FontWeight.Bold,
-                                textAlign = TextAlign.Center,
-                                shadow = Shadow(
-                                    color = shadowColor,
-                                    offset = Offset(0f, 1.5f),
-                                    blurRadius = if (hasOutline) 4.5f else 3f
-                                )
-                            ),
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        val baseSubStyle = TextStyle(
+                            fontSize = previewFontSp,
+                            lineHeight = previewFontSp * 1.28f,
+                            fontWeight = FontWeight.Bold,
+                            textAlign = TextAlign.Center
                         )
+                        Box(modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
+                            if (hasOutline) {
+                                Text(
+                                    text = previewSubText,
+                                    color = Color(renderConfig.subtitleOutlineColorHex.toInt()),
+                                    style = baseSubStyle.copy(
+                                        drawStyle = Stroke(
+                                            width = (previewTextPx * 0.16f).coerceIn(2.8f, 8f),
+                                            join = StrokeJoin.Round,
+                                            cap = StrokeCap.Round
+                                        )
+                                    ),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                text = previewSubText,
+                                color = Color(renderConfig.subtitleTextColorHex.toInt()),
+                                style = baseSubStyle.copy(
+                                    shadow = Shadow(
+                                        color = shadowColor,
+                                        offset = Offset(0f, 1.5f),
+                                        blurRadius = if (hasOutline) 3f else 3f
+                                    )
+                                ),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
@@ -867,8 +906,9 @@ fun InteractivePreviewStage(
                     tint = MaterialTheme.colorScheme.primary
                 )
             }
+            val hashTag = if (antiHashMode != AntiHashFilterMode.OFF) " · Filter:${antiHashMode.id}" else ""
             Text(
-                text = "${ratioMode.label} · Zoom ${String.format("%.2f", draftZoom)}x · Delogo ${draftBoxes.size}/4",
+                text = "${ratioMode.label} · Zoom ${String.format("%.2f", draftZoom)}x · Delogo ${draftBoxes.size}/4$hashTag",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
