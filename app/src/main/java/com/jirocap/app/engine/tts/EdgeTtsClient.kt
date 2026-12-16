@@ -22,7 +22,9 @@ import okio.ByteString
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.SocketTimeoutException
-import java.util.UUID
+import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 data class WordBoundaryMark(
     val offsetMs: Long,
@@ -103,6 +105,12 @@ object EdgeTtsClient {
         evictPoolsFn: () -> Unit = { HttpClientProvider.evictWebSocketPool() },
         onTransientFailure: (suspend (Throwable) -> Unit)? = null
     ): EdgeSynthesisResult {
+        val cleaned = sanitizeForEdgeTts(text)
+        if (cleaned.isEmpty()) {
+            throw EmptyAudioException("Empty EdgeTTS text")
+        }
+        val chunks = splitTextByUtf8Bytes(cleaned, maxBytes = 2400)
+
         var activeVoice = voiceName
         var clockSkewRetried = false
         var multilingualFallbackTried = false
@@ -111,7 +119,19 @@ object EdgeTtsClient {
         while (true) {
             pauseAwaitFn()
             try {
-                return attemptOnceFn(text, activeVoice, ratePercent, pitchHz, enableWordBoundary)
+                if (chunks.size == 1) {
+                    return attemptOnceFn(chunks[0], activeVoice, ratePercent, pitchHz, enableWordBoundary)
+                }
+                val combined = ByteArrayOutputStream()
+                for (chunk in chunks) {
+                    val part = attemptOnceFn(chunk, activeVoice, ratePercent, pitchHz, false)
+                    combined.write(part.audioBytes)
+                }
+                val bytes = combined.toByteArray()
+                if (bytes.isEmpty()) {
+                    throw EmptyAudioException("EdgeTTS returned empty audio")
+                }
+                return EdgeSynthesisResult(bytes, emptyList())
             } catch (ce: CancellationException) {
                 throw ce
             } catch (skew: ClockSkewRetryException) {
@@ -182,32 +202,43 @@ object EdgeTtsClient {
     ): EdgeSynthesisResult {
         val secMsGec = EdgeTtsDrm.generateSecMsGecV2()
         val connId = EdgeTtsDrm.generateConnectionId()
-        val url = "${EdgeTtsDrm.WSS_BASE_URL}" +
-            "?TrustedClientToken=${EdgeTtsDrm.TRUSTED_CLIENT_TOKEN}&Sec-MS-GEC=$secMsGec&Sec-MS-GEC-Version=${EdgeTtsDrm.SEC_MS_GEC_VERSION}&ConnectionId=$connId"
+        val reqId = EdgeTtsDrm.generateConnectionId()
+        val muid = EdgeTtsDrm.generateMuid()
+        val url = buildString {
+            append(EdgeTtsDrm.WSS_BASE_URL)
+            append("?TrustedClientToken=").append(urlEnc(EdgeTtsDrm.TRUSTED_CLIENT_TOKEN))
+            append("&ConnectionId=").append(connId)
+            append("&Sec-MS-GEC=").append(urlEnc(secMsGec))
+            append("&Sec-MS-GEC-Version=").append(urlEnc(EdgeTtsDrm.SEC_MS_GEC_VERSION))
+        }
 
         val request = Request.Builder()
             .url(url)
-            .header("Origin", EdgeTtsDrm.EDGE_ORIGIN)
-            .header("User-Agent", EdgeTtsDrm.EDGE_USER_AGENT)
-            .header("Cookie", "muid=${EdgeTtsDrm.generateMuid()};")
             .header("Pragma", "no-cache")
             .header("Cache-Control", "no-cache")
+            .header("Origin", EdgeTtsDrm.EDGE_ORIGIN)
+            .header("User-Agent", EdgeTtsDrm.EDGE_USER_AGENT)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Cookie", "muid=$muid;")
             .build()
 
         val deferred = CompletableDeferred<EdgeSynthesisResult>()
         val audioOut = ByteArrayOutputStream()
         val boundaries = mutableListOf<WordBoundaryMark>()
-        val reqId = UUID.randomUUID().toString().replace("-", "")
         val formattedVoice = EdgeTtsDrm.formatVoiceName(voiceName)
 
         val listener = object : WebSocketListener() {
+            @Volatile
+            private var sawTurnEnd = false
+
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 EdgeTtsDrm.adjustClockSkewFromDateHeader(response.header("Date"))
                 val ts = EdgeTtsDrm.formatEdgeTimestamp()
                 val configMsg = "X-Timestamp:$ts\r\n" +
                     "Content-Type:application/json; charset=utf-8\r\n" +
                     "Path:speech.config\r\n\r\n" +
-                    """{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"$enableWordBoundary"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}"""
+                    """{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"$enableWordBoundary"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}""" +
+                    "\r\n"
                 webSocket.send(configMsg)
 
                 val rateStr = "${if (ratePercent >= 0) "+" else ""}${ratePercent.coerceIn(-40, 60)}%"
@@ -229,7 +260,9 @@ object EdgeTtsClient {
                         boundaries += parseWordBoundaryJson(text.substring(bodyIdx + 4))
                     }
                 } else if (text.contains("Path:turn.end")) {
-                    val bytes = audioOut.toByteArray()
+                    sawTurnEnd = true
+                    val bytes = synchronized(audioOut) { audioOut.toByteArray() }
+                    webSocket.close(1000, "done")
                     if (!deferred.isCompleted) {
                         if (bytes.isEmpty()) {
                             deferred.completeExceptionally(EmptyAudioException("EdgeTTS returned empty audio"))
@@ -237,46 +270,40 @@ object EdgeTtsClient {
                             deferred.complete(EdgeSynthesisResult(bytes, boundaries.toList()))
                         }
                     }
-                    webSocket.close(1000, "done")
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                 val arr = bytes.toByteArray()
                 if (arr.size < 2) return
-                val headerLen = ((arr[0].toInt() and 0xFF) shl 8) or (arr[1].toInt() and 0xFF)
+                val headerLen = ByteBuffer.wrap(arr, 0, 2).order(ByteOrder.BIG_ENDIAN).short.toInt() and 0xFFFF
                 val dataOffset = 2 + headerLen
                 if (dataOffset < arr.size) {
                     val headerStr = String(arr, 2, headerLen, Charsets.UTF_8)
-                    if (headerStr.contains("Path:audio")) {
-                        audioOut.write(arr, dataOffset, arr.size - dataOffset)
+                    if (headerStr.contains("Path:audio") && headerStr.contains("audio/mpeg")) {
+                        synchronized(audioOut) {
+                            audioOut.write(arr, dataOffset, arr.size - dataOffset)
+                        }
                     }
                 }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                if (!deferred.isCompleted) {
-                    val bytes = audioOut.toByteArray()
-                    if (bytes.isNotEmpty()) {
-                        deferred.complete(EdgeSynthesisResult(bytes, boundaries.toList()))
-                    } else {
-                        deferred.completeExceptionally(
-                            IllegalStateException("EdgeTTS WebSocket closing ($code): $reason")
-                        )
-                    }
-                }
+                webSocket.close(1000, null)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (!deferred.isCompleted) {
-                    val bytes = audioOut.toByteArray()
-                    if (bytes.isNotEmpty()) {
-                        deferred.complete(EdgeSynthesisResult(bytes, boundaries.toList()))
-                    } else {
-                        deferred.completeExceptionally(
-                            IllegalStateException("EdgeTTS WebSocket closed ($code): $reason")
-                        )
+                    if (sawTurnEnd) {
+                        val bytes = synchronized(audioOut) { audioOut.toByteArray() }
+                        if (bytes.isNotEmpty()) {
+                            deferred.complete(EdgeSynthesisResult(bytes, boundaries.toList()))
+                            return
+                        }
                     }
+                    deferred.completeExceptionally(
+                        IllegalStateException("EdgeTTS closed before turn.end (code=$code, reason=$reason)")
+                    )
                 }
             }
 
@@ -303,11 +330,11 @@ object EdgeTtsClient {
 
         val ws = HttpClientProvider.webSocketClient.newWebSocket(request, listener)
         return try {
-            withTimeout(45_000L) { deferred.await() }
+            withTimeout(28_000L) { deferred.await() }
         } catch (tce: TimeoutCancellationException) {
-            throw SocketTimeoutException("EdgeTTS WebSocket timed out after 45s").apply { initCause(tce) }
+            throw SocketTimeoutException("EdgeTTS WebSocket timed out after 28s").apply { initCause(tce) }
         } finally {
-            runCatching { ws.close(1000, "finished") }
+            runCatching { ws.cancel() }
         }
     }
 
@@ -397,6 +424,59 @@ object EdgeTtsClient {
             FlowLineSpan(idx, start, end)
         }
     }
+
+    private val CONTROL_CHARS = Regex("""[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]""")
+
+    fun sanitizeForEdgeTts(raw: String): String {
+        return raw
+            .replace(CONTROL_CHARS, " ")
+            .replace("\u200B", "")
+            .replace("\uFEFF", "")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+    }
+
+    fun splitTextByUtf8Bytes(text: String, maxBytes: Int = 2400): List<String> {
+        val clean = text.trim()
+        if (clean.isEmpty()) return emptyList()
+        if (clean.toByteArray(Charsets.UTF_8).size <= maxBytes) return listOf(clean)
+
+        val out = mutableListOf<String>()
+        val cur = StringBuilder()
+        var curBytes = 0
+        val sentences = clean.split(Regex("""(?<=[။\.!\?])\s*""")).filter { it.isNotBlank() }
+        for (sent in sentences) {
+            val sentBytes = sent.toByteArray(Charsets.UTF_8).size
+            if (curBytes > 0 && curBytes + 1 + sentBytes > maxBytes) {
+                out.add(cur.toString().trim())
+                cur.setLength(0)
+                curBytes = 0
+            }
+            if (sentBytes <= maxBytes) {
+                if (cur.isNotEmpty()) {
+                    cur.append(' ')
+                    curBytes += 1
+                }
+                cur.append(sent)
+                curBytes += sentBytes
+            } else {
+                for (ch in sent) {
+                    val b = ch.toString().toByteArray(Charsets.UTF_8).size
+                    if (curBytes + b > maxBytes && cur.isNotEmpty()) {
+                        out.add(cur.toString().trim())
+                        cur.setLength(0)
+                        curBytes = 0
+                    }
+                    cur.append(ch)
+                    curBytes += b
+                }
+            }
+        }
+        if (cur.isNotEmpty()) out.add(cur.toString().trim())
+        return out.filter { it.isNotBlank() }
+    }
+
+    private fun urlEnc(s: String): String = URLEncoder.encode(s, "UTF-8")
 
     private fun escapeXml(s: String): String = s
         .replace("&", "&amp;")

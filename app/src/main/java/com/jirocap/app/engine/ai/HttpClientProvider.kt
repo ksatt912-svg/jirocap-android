@@ -1,6 +1,7 @@
 package com.jirocap.app.engine.ai
 
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import java.io.File
@@ -41,17 +42,22 @@ object HttpClientProvider {
     }
 
     /**
-     * Dedicated HTTP/1.1 WebSocket client with keep-alive ping and isolated connection pool
-     * so Edge TTS sockets do not share stale HTTP/2 pools with REST clients.
+     * Dedicated HTTP/1.1 WebSocket client with isolated connection pool and high-concurrency
+     * dispatcher (matching RecapForge/StudioMax fast Edge TTS transport).
      */
     val webSocketClient: OkHttpClient by lazy {
+        val wsDispatcher = Dispatcher().apply {
+            maxRequests = 32
+            maxRequestsPerHost = 16
+        }
         OkHttpClient.Builder()
+            .dispatcher(wsDispatcher)
             .protocols(listOf(Protocol.HTTP_1_1))
-            .connectTimeout(25, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(60, TimeUnit.SECONDS)
-            .pingInterval(20, TimeUnit.SECONDS)
-            .connectionPool(ConnectionPool(4, 30, TimeUnit.SECONDS))
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .pingInterval(0, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(12, 60, TimeUnit.SECONDS))
             .retryOnConnectionFailure(true)
             .build()
     }
