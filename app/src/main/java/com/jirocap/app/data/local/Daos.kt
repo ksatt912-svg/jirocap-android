@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
@@ -44,6 +45,12 @@ interface SegmentDao {
 
     @Query("DELETE FROM segments WHERE projectId = :projectId")
     suspend fun deleteByProject(projectId: String)
+
+    @Transaction
+    suspend fun replaceProjectSegments(projectId: String, segments: List<SegmentEntity>) {
+        deleteByProject(projectId)
+        upsertAll(segments)
+    }
 }
 
 @Dao

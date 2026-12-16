@@ -35,7 +35,8 @@ data class FairUsePlan(
 
 /**
  * Deterministic timeline planner implementing Studio 99 sync rules:
- * - Dubbing: 1:1 locked source timeline (no scene cutting; TTS handles <=1.25x duration-fit).
+ * - Dubbing: 1:1 locked source timeline (no scene cutting; TTS handles <=1.25x duration-fit),
+ *   strictly scoped to [partRangeMs] when rendering a 10-minute part so Part 1..N never re-render the full movie.
  * - Recap Translate / Original Recap (Fair Use OFF): Local Recap Smart Sync (max speed-up 1.25x;
  *   Auto Freeze OFF -> smooth slow-mo; Auto Freeze ON -> 1.35x slow cap + freeze-zoom on still spots).
  * - Fair Use ON: 1.5s source pieces (default 55% keep), skipping intermediate pieces, with
@@ -52,29 +53,43 @@ object FairUseTimelinePlanner {
         segments: List<SegmentEntity>,
         fairUse: FairUseConfig,
         freezeSpotsMs: List<Long>,
-        sourceDurationMs: Long
+        sourceDurationMs: Long,
+        partRangeMs: Pair<Long, Long>? = null
     ): FairUsePlan {
         val safeSrcTotal = sourceDurationMs.coerceAtLeast(1_000L)
         val activeSegs = segments.filter { !it.isSkipped && it.burmeseText.isNotBlank() }
 
-        // Mode 2: Dubbing strictly locks 1:1 source timeline
+        // Mode 2: Dubbing strictly locks 1:1 source timeline (bounded to partRangeMs when rendering a part)
         if (mode == WorkflowMode.DUBBING || activeSegs.isEmpty()) {
+            val partStart = partRangeMs?.first?.coerceIn(0L, (safeSrcTotal - 200L).coerceAtLeast(0L)) ?: 0L
+            val partEnd = partRangeMs?.second?.coerceIn(partStart + 200L, safeSrcTotal) ?: safeSrcTotal
+            val partDur = (partEnd - partStart).coerceAtLeast(200L)
+
             val clip = PlannedVideoClip(
                 kind = PlannedClipKind.MOVE,
-                srcStartMs = 0L,
-                srcEndMs = safeSrcTotal,
+                srcStartMs = partStart,
+                srcEndMs = partEnd,
                 outStartMs = 0L,
-                outEndMs = safeSrcTotal,
+                outEndMs = partDur,
                 videoSpeed = 1.0f
             )
-            val audio = activeSegs.mapNotNull { seg ->
+            val scopedSegs = if (partRangeMs != null) {
+                activeSegs.filter { it.endMs > partStart && it.startMs < partEnd }
+            } else {
+                activeSegs
+            }
+            val audio = scopedSegs.mapNotNull { seg ->
                 val path = seg.ttsAudioPath ?: return@mapNotNull null
-                PlacedAudioCue(seg.id, seg.startMs, seg.endMs.coerceAtLeast(seg.startMs + 250L), path)
+                val relStart = (seg.startMs - partStart).coerceIn(0L, (partDur - 100L).coerceAtLeast(0L))
+                val relEnd = (seg.endMs - partStart).coerceIn(relStart + 250L, partDur.coerceAtLeast(relStart + 250L))
+                PlacedAudioCue(seg.id, relStart, relEnd, path)
             }
-            val subs = activeSegs.map { seg ->
-                TimedSubtitleCue(seg.startMs * 1_000L, seg.endMs.coerceAtLeast(seg.startMs + 250L) * 1_000L, seg.burmeseText)
+            val subs = scopedSegs.map { seg ->
+                val relStart = (seg.startMs - partStart).coerceIn(0L, (partDur - 100L).coerceAtLeast(0L))
+                val relEnd = (seg.endMs - partStart).coerceIn(relStart + 250L, partDur.coerceAtLeast(relStart + 250L))
+                TimedSubtitleCue(relStart * 1_000L, relEnd * 1_000L, seg.burmeseText)
             }
-            return FairUsePlan(listOf(clip), audio, subs, safeSrcTotal, safeSrcTotal, safeSrcTotal, 0)
+            return FairUsePlan(listOf(clip), audio, subs, partDur, partDur, partDur, 0)
         }
 
         val clips = mutableListOf<PlannedVideoClip>()
@@ -232,13 +247,14 @@ object FairUseTimelinePlanner {
             subCues += TimedSubtitleCue(segOutStart * 1_000L, segOutEnd * 1_000L, seg.burmeseText)
         }
 
+        val effectiveSourceSpan = partRangeMs?.let { (s, e) -> (e - s).coerceAtLeast(1_000L) } ?: safeSrcTotal
         return FairUsePlan(
             clips = clips,
             audioCues = audioCues,
             subtitleCues = subCues,
             totalOutputDurationMs = outCursorMs.coerceAtLeast(500L),
             keptSourceMs = keptSrcMs,
-            totalSourceMs = safeSrcTotal,
+            totalSourceMs = effectiveSourceSpan,
             freezeCount = freezeCount
         )
     }

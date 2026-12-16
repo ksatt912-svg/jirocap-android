@@ -3,6 +3,7 @@ package com.jirocap.app.engine.audio
 import com.jirocap.app.data.local.DubAudioMixMode
 import com.jirocap.app.data.local.RenderConfigEntity
 import com.jirocap.app.data.local.WorkflowMode
+import com.jirocap.app.engine.ai.HttpClientProvider
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
@@ -21,9 +22,10 @@ data class PlacedAudioCue(
 
 /**
  * Windowed streaming master narration/dubbing WAV track builder (24kHz mono).
- * Streams in 10-second windows (~2 MB RAM even on 2-hour movies), resamples any non-24kHz
- * input WAV cleanly, applies bounded Dubbing duration-fit (<=1.25x), ducks original/BGM audio,
- * and runs 2-pass streaming -18 LUFS normalization.
+ * Streams in 10-second windows (~2 MB RAM even on 2-hour movies), caches decoded cues across
+ * adjacent window boundaries, resamples any non-24kHz input WAV cleanly, applies bounded
+ * Dubbing duration-fit (<=1.25x), ducks original/BGM audio, writes atomically, and runs
+ * 2-pass streaming -18 LUFS normalization.
  */
 object NarrationTrackBuilder {
     const val SAMPLE_RATE = 24_000
@@ -47,11 +49,7 @@ object NarrationTrackBuilder {
     ): File {
         outputWav.parentFile?.mkdirs()
         val totalSamples = ((totalDurationMs.coerceAtLeast(1000L) * SAMPLE_RATE) / 1000L)
-        val rawMixFile = if (renderConfig.normalizeMinus18Lufs) {
-            File(outputWav.parentFile, ".raw_master_${System.currentTimeMillis()}.wav")
-        } else {
-            outputWav
-        }
+        val rawMixFile = File(outputWav.parentFile, ".raw_master_${System.nanoTime()}.wav")
 
         // Index cue sample spans (lightweight metadata only; no PCM loaded until its window)
         val indexedCues = placements.mapNotNull { cue ->
@@ -88,6 +86,10 @@ object NarrationTrackBuilder {
         val bgmRaf = if (bgmHeader != null && bgmWavFile != null) RandomAccessFile(bgmWavFile, "r") else null
 
         var writtenDataBytes = 0L
+        // Cache decoded & fitted cue across adjacent 10s window boundaries to avoid repeated disk I/O + stretch
+        var lastDecodedCue: PreparedCueWindow? = null
+        var lastDecodedSamples: ShortArray? = null
+
         try {
             FileOutputStream(rawMixFile).use { fos ->
                 AudioPcmDsp.writeWavHeaderPlaceholder(fos, SAMPLE_RATE, channels = 1)
@@ -105,20 +107,28 @@ object NarrationTrackBuilder {
                     // 1. Mix cues overlapping [winStart, winEnd)
                     for (cue in indexedCues) {
                         if (cue.endSample <= winStart || cue.startSample >= winEnd) continue
-                        val wav = AudioPcmDsp.readWavMono(cue.file)
-                        if (wav.samples.isEmpty()) continue
-                        val resampled = if (wav.sampleRate != SAMPLE_RATE) {
-                            AudioPcmDsp.resampleMono(wav.samples, wav.sampleRate, SAMPLE_RATE)
+                        val fitted = if (lastDecodedCue === cue && lastDecodedSamples != null) {
+                            lastDecodedSamples!!
                         } else {
-                            wav.samples
+                            val wav = AudioPcmDsp.readWavMono(cue.file)
+                            if (wav.samples.isEmpty()) continue
+                            val resampled = if (wav.sampleRate != SAMPLE_RATE) {
+                                AudioPcmDsp.resampleMono(wav.samples, wav.sampleRate, SAMPLE_RATE)
+                            } else {
+                                wav.samples
+                            }
+                            val rawDurMs = (resampled.size * 1000L) / SAMPLE_RATE
+                            val stretched = if (mode == WorkflowMode.DUBBING && rawDurMs > cue.slotMs) {
+                                val neededSpeed = rawDurMs.toFloat() / cue.slotMs.toFloat()
+                                AudioPcmDsp.timeStretchBounded(resampled, neededSpeed, maxSpeed = 1.25f)
+                            } else {
+                                resampled
+                            }
+                            lastDecodedCue = cue
+                            lastDecodedSamples = stretched
+                            stretched
                         }
-                        val rawDurMs = (resampled.size * 1000L) / SAMPLE_RATE
-                        val fitted = if (mode == WorkflowMode.DUBBING && rawDurMs > cue.slotMs) {
-                            val neededSpeed = rawDurMs.toFloat() / cue.slotMs.toFloat()
-                            AudioPcmDsp.timeStretchBounded(resampled, neededSpeed, maxSpeed = 1.25f)
-                        } else {
-                            resampled
-                        }
+
                         val overlapStart = max(winStart, cue.startSample)
                         val overlapEnd = min(winEnd, cue.startSample + fitted.size.toLong())
                         if (overlapEnd > overlapStart) {
@@ -161,17 +171,19 @@ object NarrationTrackBuilder {
                     winStart = winEnd
                 }
             }
+            AudioPcmDsp.patchWavHeader(rawMixFile, writtenDataBytes, SAMPLE_RATE, channels = 1)
+
+            if (renderConfig.normalizeMinus18Lufs) {
+                HttpClientProvider.writeToFileAtomically(outputWav) { tmpNorm ->
+                    AudioPcmDsp.normalizeWavFileToMinus18Lufs(rawMixFile, tmpNorm)
+                }
+            } else {
+                HttpClientProvider.atomicMoveOrReplace(rawMixFile, outputWav)
+            }
         } finally {
             runCatching { origRaf?.close() }
             runCatching { bgmRaf?.close() }
-        }
-
-        AudioPcmDsp.patchWavHeader(rawMixFile, writtenDataBytes, SAMPLE_RATE, channels = 1)
-
-        if (renderConfig.normalizeMinus18Lufs) {
-            try {
-                AudioPcmDsp.normalizeWavFileToMinus18Lufs(rawMixFile, outputWav)
-            } finally {
+            if (rawMixFile.exists()) {
                 runCatching { rawMixFile.delete() }
             }
         }

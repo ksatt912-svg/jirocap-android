@@ -1,12 +1,17 @@
 package com.jirocap.app.engine.ai
 
-import android.util.Base64
+import com.google.gson.Gson
 import com.jirocap.app.data.local.CastCharacter
 import com.jirocap.app.data.local.SegmentEntity
 import com.jirocap.app.data.local.VoiceProfileEntity
 import com.jirocap.app.data.settings.AppSettings
 import com.jirocap.app.engine.audio.AudioPcmDsp
+import com.jirocap.app.util.DiagnosticsLogger
+import com.jirocap.app.util.TaskPauseController
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -22,16 +27,22 @@ data class DubbingCastResult(
     val speakerVoiceMap: Map<String, String>
 )
 
+private data class DiarizeWindowCheckpoint(
+    val cast: List<CastCharacter> = emptyList(),
+    val lines: List<DiarizedSpeakerLine> = emptyList()
+)
+
 /**
  * Studio 99 Dubbing Studio Engine:
- * - Audio voice-timbre & resonance gender diarization (chunked for long movies >16MB).
+ * - Audio voice-timbre & resonance gender diarization with bounded <=3.5MB / 105s windows
+ *   to eliminate JVM heap OOM spikes and per-window atomic disk checkpoints for clean resume.
  * - Strict Burmese gender/relationship pronoun dialogue translation + targeted pronoun repair.
  * - Multi-speaker Cast Voice Mapping filtered by active TTS engine with single-voice override option.
  */
 object DubbingStudioEngine {
-
-    private const val MAX_INLINE_AUDIO_BYTES = 14_000_000L
-    private const val AUDIO_WINDOW_MS = 300_000L // 5-minute windows (~9.6MB at 16kHz mono WAV)
+    private val gson = Gson()
+    internal const val MAX_INLINE_AUDIO_BYTES = 3_500_000L
+    internal const val AUDIO_WINDOW_MS = 105_000L // ~105s @ 16kHz mono WAV ≈ 3.36 MB (Base64 + JSON < ~15 MB heap)
 
     fun buildTimbreDiarizationPrompt(
         segments: List<SegmentEntity>,
@@ -106,58 +117,162 @@ object DubbingStudioEngine {
         segments: List<SegmentEntity>,
         audioChunkFile: File?,
         settings: AppSettings,
-        previousSpeakers: List<String> = emptyList()
+        previousSpeakers: List<String> = emptyList(),
+        workDir: File? = null
     ): Pair<List<CastCharacter>, Map<Int, DiarizedSpeakerLine>> = withContext(Dispatchers.IO) {
-        if (segments.isEmpty()) return@withContext emptyList<CastCharacter>() to emptyMap()
+        diarizeWithAudioInternal(
+            segments = segments,
+            audioChunkFile = audioChunkFile,
+            settings = settings,
+            previousSpeakers = previousSpeakers,
+            workDir = workDir
+        )
+    }
 
-        // If full audio WAV exceeds 14 MB, slice into 5-minute WAV windows so Gemini still hears timbre!
-        if (audioChunkFile != null && audioChunkFile.exists() && audioChunkFile.length() > MAX_INLINE_AUDIO_BYTES &&
-            audioChunkFile.extension.equals("wav", ignoreCase = true)
-        ) {
+    internal suspend fun diarizeWithAudioInternal(
+        segments: List<SegmentEntity>,
+        audioChunkFile: File?,
+        settings: AppSettings,
+        previousSpeakers: List<String> = emptyList(),
+        workDir: File? = null,
+        generateTextFn: suspend (prompt: String, settings: AppSettings, mediaParts: List<InlineMediaPart>) -> String = { p, s, m ->
+            LlmTranslationEngine.generateText(p, s, mediaParts = m, requireGemini = m.isNotEmpty())
+        }
+    ): Pair<List<CastCharacter>, Map<Int, DiarizedSpeakerLine>> {
+        if (segments.isEmpty()) return emptyList<CastCharacter>() to emptyMap()
+
+        val ckptDir = (workDir ?: audioChunkFile?.parentFile)?.let { File(it, ".diarize_ckpt").apply { mkdirs() } }
+        val scopeSig = "${segments.size}_${segments.first().orderIndex}_${segments.last().orderIndex}_${audioChunkFile?.length() ?: 0L}"
+            .hashCode().toUInt().toString(16)
+
+        val isWav = audioChunkFile != null && audioChunkFile.exists() && audioChunkFile.extension.equals("wav", ignoreCase = true)
+        val wavDurationMs = if (isWav) AudioPcmDsp.readWavDurationMs(audioChunkFile!!) else 0L
+        val needsWindowing = isWav && (audioChunkFile!!.length() > MAX_INLINE_AUDIO_BYTES || wavDurationMs > AUDIO_WINDOW_MS)
+
+        if (needsWindowing) {
             val allLines = LinkedHashMap<Int, DiarizedSpeakerLine>()
             val castById = LinkedHashMap<String, CastCharacter>()
             val knownSpeakers = previousSpeakers.toMutableList()
-            val maxEndMs = segments.maxOf { it.endMs }.coerceAtLeast(AUDIO_WINDOW_MS)
-            var winStart = 0L
+            val minStartMs = segments.minOf { it.startMs }.coerceAtLeast(0L)
+            val maxEndMs = maxOf(segments.maxOf { it.endMs }, minStartMs + AUDIO_WINDOW_MS)
+            val baseOffsetMs = if (wavDurationMs > 0L && minStartMs >= wavDurationMs) minStartMs else 0L
+            var winStart = minStartMs
             var winIdx = 0
+            val createdCkpts = mutableListOf<File>()
+
             while (winStart < maxEndMs) {
+                currentCoroutineContext().ensureActive()
+                TaskPauseController.awaitIfPaused()
                 val winEnd = winStart + AUDIO_WINDOW_MS
                 val winSegs = segments.filter { it.startMs in winStart until winEnd }
                 if (winSegs.isNotEmpty()) {
-                    val tempWav = File(audioChunkFile.parentFile, ".diarize_win_${winIdx++}.wav")
-                    try {
-                        AudioPcmDsp.sliceWavFileMono(audioChunkFile, winStart, winEnd, tempWav)
-                        val media = if (tempWav.exists() && tempWav.length() in 1L..MAX_INLINE_AUDIO_BYTES) {
-                            listOf(InlineMediaPart("audio/wav", Base64.encodeToString(tempWav.readBytes(), Base64.NO_WRAP)))
-                        } else emptyList()
-                        val prompt = buildTimbreDiarizationPrompt(winSegs, knownSpeakers, hasAudio = media.isNotEmpty(), windowOffsetMs = winStart)
-                        val raw = LlmTranslationEngine.generateText(prompt, settings, mediaParts = media, requireGemini = media.isNotEmpty())
-                        val (winCast, winMap) = parseDiarizationJson(raw)
-                        allLines.putAll(winMap)
-                        winCast.forEach { c ->
-                            if (!castById.containsKey(c.castId) || castById[c.castId]?.gender == "unsure") {
-                                castById[c.castId] = c
+                    val ckptFile = ckptDir?.let { File(it, "w_${scopeSig}_$winIdx.json") }
+                    val cached = ckptFile?.let(::loadWindowCheckpoint)
+                    val (winCast, winMap) = if (cached != null && cached.lines.isNotEmpty()) {
+                        cached.cast to cached.lines.associateBy { it.orderIndex }
+                    } else {
+                        val tempWav = File(audioChunkFile!!.parentFile, ".diarize_win_${winIdx}.wav")
+                        try {
+                            val sliceStart = (winStart - baseOffsetMs).coerceAtLeast(0L)
+                            val sliceEnd = (winEnd - baseOffsetMs).coerceAtLeast(sliceStart + 1_000L)
+                            HttpClientProvider.writeToFileAtomically(tempWav) { tmp ->
+                                AudioPcmDsp.sliceWavFileMono(audioChunkFile, sliceStart, sliceEnd, tmp)
                             }
-                            if (c.castId !in knownSpeakers) knownSpeakers += c.castId
+                            runSingleDiarizeCallWithRetry(
+                                segments = winSegs,
+                                audioFile = tempWav.takeIf { it.exists() && it.length() in 100L..MAX_INLINE_AUDIO_BYTES },
+                                previousSpeakers = knownSpeakers,
+                                windowOffsetMs = winStart,
+                                settings = settings,
+                                generateTextFn = generateTextFn
+                            )
+                        } finally {
+                            runCatching { tempWav.delete() }
+                        }.also { (c, m) ->
+                            if (ckptFile != null && m.isNotEmpty()) {
+                                saveWindowCheckpoint(ckptFile, DiarizeWindowCheckpoint(c, m.values.toList()))
+                                createdCkpts += ckptFile
+                            }
                         }
-                    } finally {
-                        runCatching { tempWav.delete() }
                     }
+
+                    allLines.putAll(winMap)
+                    winCast.forEach { c ->
+                        if (!castById.containsKey(c.castId) || castById[c.castId]?.gender == "unsure") {
+                            castById[c.castId] = c
+                        }
+                        if (c.castId !in knownSpeakers) knownSpeakers += c.castId
+                    }
+                    winIdx++
                 }
                 winStart = winEnd
             }
-            return@withContext castById.values.toList() to allLines
+
+            // Clean up window checkpoints after full diarization succeeds
+            createdCkpts.forEach { runCatching { it.delete() } }
+            return castById.values.toList() to allLines
         }
 
-        val media = if (audioChunkFile != null && audioChunkFile.exists() && audioChunkFile.length() in 1L..MAX_INLINE_AUDIO_BYTES) {
-            val mime = if (audioChunkFile.extension.equals("mp3", true)) "audio/mp3" else "audio/wav"
-            listOf(InlineMediaPart(mime, Base64.encodeToString(audioChunkFile.readBytes(), Base64.NO_WRAP)))
-        } else {
-            emptyList()
+        val boundedFile = audioChunkFile?.takeIf { it.exists() && it.length() in 1L..MAX_INLINE_AUDIO_BYTES }
+        return runSingleDiarizeCallWithRetry(
+            segments = segments,
+            audioFile = boundedFile,
+            previousSpeakers = previousSpeakers,
+            windowOffsetMs = 0L,
+            settings = settings,
+            generateTextFn = generateTextFn
+        )
+    }
+
+    private suspend fun runSingleDiarizeCallWithRetry(
+        segments: List<SegmentEntity>,
+        audioFile: File?,
+        previousSpeakers: List<String>,
+        windowOffsetMs: Long,
+        settings: AppSettings,
+        generateTextFn: suspend (String, AppSettings, List<InlineMediaPart>) -> String
+    ): Pair<List<CastCharacter>, Map<Int, DiarizedSpeakerLine>> {
+        val prompt = buildTimbreDiarizationPrompt(
+            segments = segments,
+            previousSpeakers = previousSpeakers,
+            hasAudio = audioFile != null,
+            windowOffsetMs = windowOffsetMs
+        )
+        var lastResult: Pair<List<CastCharacter>, Map<Int, DiarizedSpeakerLine>> = emptyList<CastCharacter>() to emptyMap()
+        repeat(2) { attempt ->
+            // Scope Base64 media strictly inside this attempt so heap is freed immediately after the call
+            val raw = run {
+                val media = if (audioFile != null && audioFile.exists() && audioFile.length() in 1L..MAX_INLINE_AUDIO_BYTES) {
+                    val mime = when (audioFile.extension.lowercase()) {
+                        "mp3" -> "audio/mp3"
+                        "m4a", "mp4" -> "audio/mp4"
+                        else -> "audio/wav"
+                    }
+                    listOf(InlineMediaPart(mime, HttpClientProvider.encodeBase64(audioFile.readBytes())))
+                } else emptyList()
+                generateTextFn(prompt, settings, media)
+            }
+            val parsed = parseDiarizationJson(raw)
+            lastResult = parsed
+            if (parsed.second.isNotEmpty()) return parsed
+            if (attempt == 0) {
+                DiagnosticsLogger.warn("Dubbing", "Empty diarization JSON on attempt 1, retrying window...")
+            }
         }
-        val prompt = buildTimbreDiarizationPrompt(segments, previousSpeakers, hasAudio = media.isNotEmpty())
-        val raw = LlmTranslationEngine.generateText(prompt, settings, mediaParts = media, requireGemini = media.isNotEmpty())
-        parseDiarizationJson(raw)
+        return lastResult
+    }
+
+    private fun saveWindowCheckpoint(file: File, ckpt: DiarizeWindowCheckpoint) {
+        runCatching {
+            HttpClientProvider.writeBytesAtomically(file, gson.toJson(ckpt).toByteArray(Charsets.UTF_8))
+        }
+    }
+
+    private fun loadWindowCheckpoint(file: File): DiarizeWindowCheckpoint? {
+        if (!file.exists() || file.length() < 4L) return null
+        return runCatching {
+            gson.fromJson(file.readText(Charsets.UTF_8), DiarizeWindowCheckpoint::class.java)
+        }.getOrNull()
     }
 
     fun assignCastVoices(

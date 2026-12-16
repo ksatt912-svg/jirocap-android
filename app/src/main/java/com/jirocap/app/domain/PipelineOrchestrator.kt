@@ -7,6 +7,7 @@ import com.jirocap.app.data.local.CastCharacter
 import com.jirocap.app.data.local.JiroCapDatabase
 import com.jirocap.app.data.local.ProjectEntity
 import com.jirocap.app.data.local.RenderConfigEntity
+import com.jirocap.app.data.local.SegmentEntity
 import com.jirocap.app.data.local.SegmentStatus
 import com.jirocap.app.data.local.WorkflowMode
 import com.jirocap.app.data.settings.SettingsStore
@@ -27,6 +28,7 @@ import com.jirocap.app.engine.video.Mp4LosslessMerger
 import com.jirocap.app.engine.video.RenderEngine
 import com.jirocap.app.service.RenderForegroundService
 import com.jirocap.app.util.DiagnosticsLogger
+import com.jirocap.app.util.StoragePreflightChecker
 import com.jirocap.app.util.TaskPauseController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -57,6 +59,8 @@ class PipelineOrchestrator(
 
     private var lastLoggedMsg: String = ""
     private var progressPrefix: String = ""
+
+    @Volatile
     private var keepServiceRunning: Boolean = false
 
     private fun report(step: Int, msg: String, pct: Int) {
@@ -113,10 +117,14 @@ class PipelineOrchestrator(
     private fun projectDir(projectId: String): File =
         File(context.filesDir, "projects/$projectId").apply { mkdirs() }
 
+    private fun partSpeechWavFile(dir: File, partIndex: Int?): File =
+        if (partIndex != null) File(dir, "source_speech_part_%02d.wav".format(partIndex + 1))
+        else File(dir, "source_speech.wav")
+
     private fun referenceSrtFile(projectId: String): File =
         File(projectDir(projectId), "reference_subtitles.srt")
 
-    fun loadReferenceSrtCues(projectId: String): List<com.jirocap.app.data.local.SegmentEntity> {
+    fun loadReferenceSrtCues(projectId: String): List<SegmentEntity> {
         val file = referenceSrtFile(projectId)
         if (!file.exists() || file.length() == 0L) return emptyList()
         return runCatching { TranscriptionEngine.parseSrt(file.readText(Charsets.UTF_8), projectId) }
@@ -154,6 +162,17 @@ class PipelineOrchestrator(
         return "${project.sourceVideoPath}|${project.sourceDurationMs}|part=${partIndex ?: "full"}|ref=$refSig|stage1_v3"
     }
 
+    private fun computeScriptBatchScopeHash(
+        project: ProjectEntity,
+        partIndex: Int?,
+        segments: List<SegmentEntity>
+    ): String {
+        val firstId = segments.firstOrNull()?.id.orEmpty()
+        val lastId = segments.lastOrNull()?.id.orEmpty()
+        val raw = "${project.mode().id}|part=${partIndex ?: "full"}|n=${segments.size}|$firstId|$lastId|${project.tellingStyleId}|${project.dubOutputLanguage}"
+        return (raw.hashCode().toLong() and 0xFFFFFFFFL).toString(16)
+    }
+
     suspend fun runExtractAudioOrOcr(
         projectId: String,
         useOcr: Boolean,
@@ -166,18 +185,24 @@ class PipelineOrchestrator(
             val dir = projectDir(projectId)
             val (rangeStartMs, rangeEndMs) = StoryMemoryBridge.computePartRangeMs(project.sourceDurationMs, partIndex)
             val partTag = if (partIndex != null) " (${StoryMemoryBridge.formatPartLabel(project.sourceDurationMs, partIndex)})" else ""
+
+            PipelineCheckpointStore.update(dir) {
+                it.copy(activePartIndex = partIndex, stage = ProjectPipelineCheckpoint.STAGE_EXTRACT)
+            }
+
             val segments = if (useOcr) {
                 report(1, "Reading hardcoded subtitles$partTag (ML Kit OCR)...", 10)
                 VideoOcrEngine.extractHardcodedSubtitles(
                     videoPath = project.sourceVideoPath,
                     projectId = projectId,
                     durationMs = project.sourceDurationMs,
-                    language = ocrLang
+                    language = ocrLang,
+                    startMs = rangeStartMs,
+                    endMs = rangeEndMs
                 ) { pct -> report(1, "OCR scanning frames$partTag ($pct%)...", pct) }
-                    .filter { partIndex == null || (it.startMs in rangeStartMs..rangeEndMs) }
             } else {
                 report(1, "Extracting audio$partTag for transcription...", 15)
-                val wav = File(dir, "source_speech.wav")
+                val wav = partSpeechWavFile(dir, partIndex)
                 AudioExtractor.decodeAudioToMonoWav(
                     inputFile = File(project.sourceVideoPath),
                     outputWav = wav,
@@ -185,11 +210,12 @@ class PipelineOrchestrator(
                     startMs = rangeStartMs,
                     endMs = rangeEndMs
                 )
+                val sig = PipelineCheckpointStore.buildAudioSignature(partIndex, rangeStartMs, rangeEndMs, wav)
+                PipelineCheckpointStore.update(dir) { it.copy(sourceAudioSignature = sig) }
                 report(1, "Transcribing speech$partTag (Whisper/Gemini)...", 55)
                 TranscriptionEngine.transcribeAudioFile(wav, projectId, settings, offsetMs = rangeStartMs)
             }
-            db.segmentDao().deleteByProject(projectId)
-            db.segmentDao().upsertAll(segments)
+            db.segmentDao().replaceProjectSegments(projectId, segments)
             db.projectDao().update(
                 project.copy(
                     stage1CacheHash = "",
@@ -197,6 +223,9 @@ class PipelineOrchestrator(
                     updatedAtMs = System.currentTimeMillis()
                 )
             )
+            PipelineCheckpointStore.update(dir) {
+                it.copy(completedScriptBatches = emptySet(), scriptBatchScopeHash = "")
+            }
             finish(2, "Extracted ${segments.size} lines$partTag")
         } catch (ce: CancellationException) {
             markCancelled()
@@ -213,8 +242,7 @@ class PipelineOrchestrator(
             DiagnosticsLogger.warn("SRT", "No timed lines found in imported subtitle/transcript")
             return@withContext 0
         }
-        db.segmentDao().deleteByProject(projectId)
-        db.segmentDao().upsertAll(parsed)
+        db.segmentDao().replaceProjectSegments(projectId, parsed)
         referenceSrtFile(projectId).writeText(srtText, Charsets.UTF_8)
         db.projectDao().update(
             project.copy(
@@ -223,6 +251,9 @@ class PipelineOrchestrator(
                 updatedAtMs = System.currentTimeMillis()
             )
         )
+        PipelineCheckpointStore.update(projectDir(projectId)) {
+            it.copy(completedScriptBatches = emptySet(), scriptBatchScopeHash = "")
+        }
         DiagnosticsLogger.success("SRT", "Imported ${parsed.size} timed lines")
         parsed.size
     }
@@ -235,12 +266,17 @@ class PipelineOrchestrator(
         try {
             val project = db.projectDao().getById(projectId) ?: error("Project not found")
             val settings = settingsStore.getSnapshot()
+            val dir = projectDir(projectId)
             val existingSegments = db.segmentDao().getByProject(projectId)
             val renderCfg = db.renderConfigDao().getByProject(projectId) ?: RenderConfigEntity(projectId)
             val config = project.toScriptWritingConfig()
+            val (rangeStartMs, rangeEndMs) = StoryMemoryBridge.computePartRangeMs(project.sourceDurationMs, partIndex)
 
             when (project.mode()) {
                 WorkflowMode.ORIGINAL_RECAP -> {
+                    PipelineCheckpointStore.update(dir) {
+                        it.copy(activePartIndex = partIndex, stage = ProjectPipelineCheckpoint.STAGE_SCRIPT_TRANSLATE)
+                    }
                     val expectedHash = computeStage1CacheHash(project, partIndex)
                     val cacheValid = !forceReanalyzeVideo &&
                         project.stage1CacheHash == expectedHash &&
@@ -261,7 +297,6 @@ class PipelineOrchestrator(
                         prevPartSegmentsTail.ifBlank { savedTail }
                     } else ""
 
-                    val (rangeStartMs, rangeEndMs) = StoryMemoryBridge.computePartRangeMs(project.sourceDurationMs, partIndex)
                     val partLabel = StoryMemoryBridge.formatPartLabel(project.sourceDurationMs, partIndex)
                     if (priorCast.isNotEmpty() || priorLedger.isNotEmpty()) {
                         DiagnosticsLogger.info(
@@ -292,7 +327,7 @@ class PipelineOrchestrator(
                         rangeStartMs = rangeStartMs,
                         rangeEndMs = rangeEndMs,
                         referenceSrtCues = refCues,
-                        workDir = File(projectDir(projectId), "stage1_tmp")
+                        workDir = File(dir, "stage1_tmp")
                     ) { msg, pct -> report(2, msg, pct) }
 
                     val newTail = finalBeats
@@ -306,8 +341,7 @@ class PipelineOrchestrator(
                         partLabel = partLabel
                     )
 
-                    db.segmentDao().deleteByProject(projectId)
-                    db.segmentDao().upsertAll(finalBeats)
+                    db.segmentDao().replaceProjectSegments(projectId, finalBeats)
                     db.projectDao().update(
                         project.copy(
                             castRegistryJson = gson.toJson(cast),
@@ -324,22 +358,92 @@ class PipelineOrchestrator(
 
                 WorkflowMode.DUBBING -> {
                     require(existingSegments.isNotEmpty()) { "Transcribe သို့ SRT အရင်ထည့်ပါ။" }
-                    report(2, "Analyzing speakers & voice timbre...", 20)
-                    val audioFile = File(projectDir(projectId), "source_speech.wav").takeIf { it.exists() }
-                    val (cast, diarizedMap) = DubbingStudioEngine.diarizeWithAudio(existingSegments, audioFile, settings)
-                    val tagged = existingSegments.map { seg ->
-                        val d = diarizedMap[seg.orderIndex]
-                        if (d != null) seg.copy(speakerId = d.speakerLabel, speakerGender = d.gender) else seg
+                    PipelineCheckpointStore.update(dir) {
+                        it.copy(activePartIndex = partIndex, stage = ProjectPipelineCheckpoint.STAGE_SCRIPT_DIARIZE)
+                    }
+
+                    // Verify part-scoped speech audio provenance so Part 2+ never reads Part 1's stale WAV
+                    val expectedSpeechWav = partSpeechWavFile(dir, partIndex)
+                    val curCkpt = PipelineCheckpointStore.load(dir)
+                    val expectedSig = PipelineCheckpointStore.buildAudioSignature(partIndex, rangeStartMs, rangeEndMs, expectedSpeechWav)
+                    val audioFile: File? = if (expectedSpeechWav.exists() && expectedSpeechWav.length() > 100L && curCkpt.sourceAudioSignature == expectedSig) {
+                        expectedSpeechWav
+                    } else if (File(project.sourceVideoPath).exists()) {
+                        report(2, "Extracting part audio for voice timbre analysis...", 12)
+                        runCatching {
+                            AudioExtractor.decodeAudioToMonoWav(
+                                inputFile = File(project.sourceVideoPath),
+                                outputWav = expectedSpeechWav,
+                                targetSampleRate = 16_000,
+                                startMs = rangeStartMs,
+                                endMs = rangeEndMs
+                            )
+                            val newSig = PipelineCheckpointStore.buildAudioSignature(partIndex, rangeStartMs, rangeEndMs, expectedSpeechWav)
+                            PipelineCheckpointStore.update(dir) { it.copy(sourceAudioSignature = newSig) }
+                            expectedSpeechWav
+                        }.getOrNull()
+                    } else null
+
+                    val alreadyDiarized = existingSegments.all { it.speakerId.isNotBlank() }
+                    val cast: List<CastCharacter>
+                    val tagged: List<SegmentEntity>
+                    if (alreadyDiarized) {
+                        cast = StoryMemoryBridge.parseCast(project.castRegistryJson).ifEmpty {
+                            existingSegments.groupBy { it.speakerId }.map { (spk, list) ->
+                                CastCharacter(castId = spk, name = spk, nameMy = spk, gender = list.first().speakerGender)
+                            }
+                        }
+                        tagged = existingSegments
+                        DiagnosticsLogger.info("Dubbing", "Resumed diarized speakers (${cast.size} speakers)")
+                    } else {
+                        report(2, "Analyzing speakers & voice timbre...", 20)
+                        val (diarizedCast, diarizedMap) = DubbingStudioEngine.diarizeWithAudio(
+                            segments = existingSegments,
+                            audioChunkFile = audioFile,
+                            settings = settings,
+                            workDir = dir
+                        )
+                        cast = diarizedCast
+                        tagged = existingSegments.map { seg ->
+                            val d = diarizedMap[seg.orderIndex]
+                            if (d != null) seg.copy(speakerId = d.speakerLabel, speakerGender = d.gender) else seg
+                        }
+                        db.segmentDao().upsertAll(tagged)
+                        db.projectDao().update(
+                            project.copy(
+                                castRegistryJson = gson.toJson(cast),
+                                updatedAtMs = System.currentTimeMillis()
+                            )
+                        )
+                    }
+
+                    val batchScopeHash = computeScriptBatchScopeHash(project, partIndex, tagged)
+                    var ckpt = PipelineCheckpointStore.update(dir) { prev ->
+                        val sameScope = prev.scriptBatchScopeHash == batchScopeHash
+                        prev.copy(
+                            stage = ProjectPipelineCheckpoint.STAGE_SCRIPT_TRANSLATE,
+                            scriptBatchScopeHash = batchScopeHash,
+                            completedScriptBatches = if (sameScope) prev.completedScriptBatches else emptySet()
+                        )
                     }
 
                     val translated = tagged.toMutableList()
                     val batches = tagged.chunked(20)
                     for ((bIdx, batch) in batches.withIndex()) {
+                        TaskPauseController.awaitIfPaused()
+                        val batchAlreadySaved = bIdx in ckpt.completedScriptBatches &&
+                            batch.all { it.burmeseText.isNotBlank() && (it.status == SegmentStatus.TRANSLATED.name || it.status == SegmentStatus.TTS_READY.name) }
+                        if (batchAlreadySaved) {
+                            report(2, "Resumed dubbing batch ${bIdx + 1}/${batches.size} (saved)...", 35 + (bIdx * 50) / batches.size)
+                            continue
+                        }
+
                         report(2, "Translating dubbing dialogue ${bIdx + 1}/${batches.size}...", 35 + (bIdx * 50) / batches.size)
                         val prompt = LlmPromptBuilder.buildDubbingTranslationPrompt(batch, cast, project.dubOutputLanguage)
                         val raw = LlmTranslationEngine.generateText(prompt, settings)
                         val map = LlmTranslationEngine.parseIdTextItemsJson(raw)
-                        val flaggedForRepair = mutableListOf<Pair<com.jirocap.app.data.local.SegmentEntity, List<String>>>()
+                        val flaggedForRepair = mutableListOf<Pair<SegmentEntity, List<String>>>()
+                        val batchUpdatedIndices = mutableListOf<Int>()
 
                         batch.forEach { seg ->
                             val txt = map[seg.orderIndex].orEmpty()
@@ -347,6 +451,7 @@ class PipelineOrchestrator(
                             if (idx >= 0 && txt.isNotBlank()) {
                                 val updatedSeg = translated[idx].copy(burmeseText = txt, status = SegmentStatus.TRANSLATED.name)
                                 translated[idx] = updatedSeg
+                                batchUpdatedIndices += idx
                                 val pronounWarnings = BurmeseGrammarAuditor.auditDubbingPronouns(txt, seg.speakerGender)
                                 if (pronounWarnings.isNotEmpty()) {
                                     flaggedForRepair += updatedSeg to pronounWarnings
@@ -374,6 +479,14 @@ class PipelineOrchestrator(
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        // Persist this batch incrementally to Room + checkpoint so crashes never discard prior batches
+                        if (batchUpdatedIndices.isNotEmpty()) {
+                            db.segmentDao().upsertAll(batchUpdatedIndices.map { translated[it] })
+                            ckpt = PipelineCheckpointStore.update(dir) {
+                                it.copy(completedScriptBatches = it.completedScriptBatches + bIdx)
                             }
                         }
                     }
@@ -407,10 +520,22 @@ class PipelineOrchestrator(
 
                 WorkflowMode.RECAP_TRANSLATE -> {
                     require(existingSegments.isNotEmpty()) { "Transcribe / OCR / SRT အရင်ထည့်ပါ။" }
+                    val batchScopeHash = computeScriptBatchScopeHash(project, partIndex, existingSegments)
+                    var ckpt = PipelineCheckpointStore.update(dir) { prev ->
+                        val sameScope = prev.scriptBatchScopeHash == batchScopeHash
+                        prev.copy(
+                            activePartIndex = partIndex,
+                            stage = ProjectPipelineCheckpoint.STAGE_SCRIPT_TRANSLATE,
+                            scriptBatchScopeHash = batchScopeHash,
+                            completedScriptBatches = if (sameScope) prev.completedScriptBatches else emptySet()
+                        )
+                    }
+
                     var contextMemory = project.contextMemoryJson.ifBlank { "{}" }
-                    if (config.runContextMemory) {
+                    if (config.runContextMemory && ckpt.completedScriptBatches.isEmpty()) {
                         val memChunks = existingSegments.chunked(80)
                         for ((mIdx, chunk) in memChunks.withIndex()) {
+                            TaskPauseController.awaitIfPaused()
                             report(2, "Building Story Context Memory ${mIdx + 1}/${memChunks.size}...", 10 + (mIdx * 12) / memChunks.size.coerceAtLeast(1))
                             val memPrompt = LlmPromptBuilder.buildContextMemoryPrompt(
                                 contextMemory,
@@ -428,6 +553,15 @@ class PipelineOrchestrator(
                     val batches = existingSegments.chunked(20)
                     var prevTranslatedLine: String? = null
                     for ((bIdx, batch) in batches.withIndex()) {
+                        TaskPauseController.awaitIfPaused()
+                        val batchAlreadySaved = bIdx in ckpt.completedScriptBatches &&
+                            batch.all { it.burmeseText.isNotBlank() && (it.status == SegmentStatus.TRANSLATED.name || it.status == SegmentStatus.TTS_READY.name) }
+                        if (batchAlreadySaved) {
+                            prevTranslatedLine = batch.lastOrNull { it.burmeseText.isNotBlank() }?.burmeseText ?: prevTranslatedLine
+                            report(2, "Resumed recap batch ${bIdx + 1}/${batches.size} (saved)...", 25 + (bIdx * 55) / batches.size)
+                            continue
+                        }
+
                         report(2, "Translating recap batch ${bIdx + 1}/${batches.size}...", 25 + (bIdx * 55) / batches.size)
                         val firstIdx = batch.first().orderIndex
                         val before = updated.filter { it.orderIndex < firstIdx }.takeLast(3)
@@ -464,12 +598,22 @@ class PipelineOrchestrator(
                             }
                         }
 
+                        val batchUpdatedIndices = mutableListOf<Int>()
                         batch.forEach { seg ->
                             val txt = translatedMap[seg.orderIndex].orEmpty()
                             val idx = updated.indexOfFirst { it.id == seg.id }
                             if (idx >= 0 && txt.isNotBlank()) {
                                 updated[idx] = updated[idx].copy(burmeseText = txt, status = SegmentStatus.TRANSLATED.name)
+                                batchUpdatedIndices += idx
                                 prevTranslatedLine = txt
+                            }
+                        }
+
+                        // Persist this batch incrementally to Room + checkpoint
+                        if (batchUpdatedIndices.isNotEmpty()) {
+                            db.segmentDao().upsertAll(batchUpdatedIndices.map { updated[it] })
+                            ckpt = PipelineCheckpointStore.update(dir) {
+                                it.copy(completedScriptBatches = it.completedScriptBatches + bIdx)
                             }
                         }
                     }
@@ -501,14 +645,17 @@ class PipelineOrchestrator(
     suspend fun runVoiceSynthesis(projectId: String) = withContext(Dispatchers.IO) {
         try {
             val project = db.projectDao().getById(projectId) ?: error("Project not found")
+            val dir = projectDir(projectId)
             val segments = db.segmentDao().getByProject(projectId)
             val renderCfg = db.renderConfigDao().getByProject(projectId) ?: RenderConfigEntity(projectId)
             val settings = settingsStore.getSnapshot()
             val profiles = db.voiceProfileDao().getAll().ifEmpty { TtsOrchestrator.defaultVoiceCatalog() }
 
+            PipelineCheckpointStore.update(dir) { it.copy(stage = ProjectPipelineCheckpoint.STAGE_TTS) }
+
             val updated = TtsOrchestrator.synthesizeProjectSegments(
                 context = context,
-                projectDir = projectDir(projectId),
+                projectDir = dir,
                 segments = segments,
                 renderConfig = renderCfg,
                 settings = settings,
@@ -570,6 +717,19 @@ class PipelineOrchestrator(
             val segments = db.segmentDao().getByProject(projectId)
             val renderCfg = db.renderConfigDao().getByProject(projectId) ?: RenderConfigEntity(projectId)
             val dir = projectDir(projectId)
+            val partRangeMs = partIndex?.let { StoryMemoryBridge.computePartRangeMs(project.sourceDurationMs, it) }
+            val renderDurationMs = partRangeMs?.let { (s, e) -> (e - s).coerceAtLeast(10_000L) } ?: project.sourceDurationMs
+
+            StoragePreflightChecker.requireSpace(
+                dir = dir,
+                requiredBytes = StoragePreflightChecker.estimatePartRenderRequiredBytes(renderDurationMs),
+                operationLabel = if (partIndex != null) "Render Part ${partIndex + 1}" else "Render Export"
+            )
+
+            val ckpt = PipelineCheckpointStore.update(dir) {
+                it.copy(activePartIndex = partIndex, stage = ProjectPipelineCheckpoint.STAGE_RENDER)
+            }
+
             val partSuffix = if (partIndex != null) "_Part%02d".format(partIndex + 1) else ""
             val outMp4 = customOutputFile ?: File(dir, "JiroCap_${project.id.take(6)}${partSuffix}_${System.currentTimeMillis()}.mp4")
             outMp4.parentFile?.mkdirs()
@@ -580,8 +740,15 @@ class PipelineOrchestrator(
                 segments = segments,
                 renderConfig = renderCfg,
                 workDir = File(dir, "render_work"),
-                outputMp4 = outMp4
+                outputMp4 = outMp4,
+                partRangeMs = partRangeMs,
+                preferredPortraitEncoding = ckpt.resolvedPortraitEncoding,
+                onPortraitEncodingResolved = { resolved ->
+                    PipelineCheckpointStore.update(dir) { it.copy(resolvedPortraitEncoding = resolved) }
+                }
             ) { msg, pct -> report(4, msg, pct) }
+
+            check(outMp4.exists() && outMp4.length() > 10_000L) { "Rendered MP4 is missing or empty: ${outMp4.name}" }
 
             if (saveToGallery) {
                 GalleryExportHelper.saveMp4ToGallery(context, outMp4, "${project.title}${partSuffix}_JiroCap.mp4")
@@ -591,6 +758,21 @@ class PipelineOrchestrator(
                 StoryMemoryBridge.markPartCompleted(latestProject.contextMemoryJson, partIndex)
             } else {
                 latestProject.contextMemoryJson
+            }
+            if (partIndex != null) {
+                PipelineCheckpointStore.update(dir) { cur ->
+                    val record = CompletedPartRecord(
+                        partIndex = partIndex,
+                        filePath = outMp4.absolutePath,
+                        fileSizeBytes = outMp4.length(),
+                        durationMs = renderDurationMs,
+                        verifiedAtMs = System.currentTimeMillis()
+                    )
+                    cur.copy(
+                        stage = ProjectPipelineCheckpoint.STAGE_DONE,
+                        completedParts = cur.completedParts + (partIndex to record)
+                    )
+                }
             }
             db.projectDao().update(
                 latestProject.copy(
@@ -640,9 +822,10 @@ class PipelineOrchestrator(
     /**
      * True unattended Auto 10-Minute Part-by-Part pipeline for long videos (>10 mins):
      * Automatically processes Part 1 -> Part 2 -> ... -> Part N sequentially, carrying Cast +
-     * Story Continuity Memory across parts, saving each rendered 10-min part safely on disk & Gallery,
-     * resting API keys briefly between parts, resuming cleanly from the next pending part on restart,
-     * and optionally lossless-merging all parts into one seamless full movie MP4 at the end.
+     * Story Continuity Memory + uniform portrait encoding across parts, saving each rendered
+     * 10-min part safely on disk & Gallery, cleaning verified temp caches (`tts`, `render_work`,
+     * `stage1_tmp`, per-part speech WAV), resuming idempotently from checkpoints, and
+     * optionally lossless-merging all parts into one seamless full movie MP4 at the end.
      */
     suspend fun runAutoTenMinPartsPipeline(
         projectId: String,
@@ -661,16 +844,31 @@ class PipelineOrchestrator(
         val partsDir = File(dir, "auto_parts").apply { mkdirs() }
         keepServiceRunning = true
         try {
+            StoragePreflightChecker.requireSpace(
+                dir = dir,
+                requiredBytes = StoragePreflightChecker.estimateAuto10MinRunRequiredBytes(
+                    sourceDurationMs = initialProject.sourceDurationMs,
+                    sourceFileBytes = File(initialProject.sourceVideoPath).length()
+                ),
+                operationLabel = "Auto 10-Min ($partCount parts)"
+            )
+
+            // Reconcile disk checkpoint against actual MP4 files so corrupt/missing parts re-render cleanly
+            val reconciledCkpt = PipelineCheckpointStore.reconcileCompletedParts(dir, partsDir)
+
             for (pIdx in 0 until partCount) {
                 TaskPauseController.awaitIfPaused()
                 val curProj = db.projectDao().getById(projectId) ?: return@withContext
                 val completedSet = StoryMemoryBridge.readCompletedParts(curProj.contextMemoryJson)
                 val partFile = File(partsDir, "part_%02d.mp4".format(pIdx + 1))
+                val ckptRec = reconciledCkpt.completedParts[pIdx]
 
-                if (pIdx in completedSet && partFile.exists() && partFile.length() > 50_000L) {
+                if ((pIdx in completedSet || ckptRec != null) &&
+                    PipelineCheckpointStore.isPartOutputVerified(ckptRec, partFile)
+                ) {
                     DiagnosticsLogger.info(
                         "Auto10m",
-                        "Skipping completed Part ${pIdx + 1}/$partCount (${partFile.length() / 1024} KB)"
+                        "Skipping verified Part ${pIdx + 1}/$partCount (${partFile.length() / 1024} KB)"
                     )
                     continue
                 }
@@ -701,10 +899,20 @@ class PipelineOrchestrator(
                                     beatId = "L${idx + 1}"
                                 )
                             }
-                        if (sliced.isNotEmpty()) {
+                        // Check if current DB segments already belong to this part (mid-script resume!)
+                        val curCkpt = PipelineCheckpointStore.load(dir)
+                        val dbAlreadyMatchesThisPart = curCkpt.activePartIndex == pIdx &&
+                            existingSegs.isNotEmpty() &&
+                            existingSegs.all { it.startMs >= rStart - 1_000L && it.startMs <= rEnd + 1_000L }
+
+                        if (dbAlreadyMatchesThisPart) {
+                            DiagnosticsLogger.info("Auto10m", "Resuming in-progress script lines for $partLabel (${existingSegs.size} lines)")
+                        } else if (sliced.isNotEmpty()) {
                             DiagnosticsLogger.info("Auto10m", "Sliced ${sliced.size} imported SRT lines for $partLabel")
-                            db.segmentDao().deleteByProject(projectId)
-                            db.segmentDao().upsertAll(sliced)
+                            db.segmentDao().replaceProjectSegments(projectId, sliced)
+                            PipelineCheckpointStore.update(dir) {
+                                it.copy(activePartIndex = pIdx, completedScriptBatches = emptySet(), scriptBatchScopeHash = "")
+                            }
                         } else {
                             runExtractAudioOrOcr(projectId, useOcr = false, partIndex = pIdx)
                             if (_progress.value.error != null) return@withContext
@@ -726,10 +934,14 @@ class PipelineOrchestrator(
                 )
                 if (_progress.value.error != null) return@withContext
 
-                // Clean temporary per-part caches so 2-3 hour movies never fill phone storage
-                runCatching { File(dir, "render_work").deleteRecursively() }
-                runCatching { File(dir, "stage1_tmp").deleteRecursively() }
-                runCatching { File(dir, "tts_segments").deleteRecursively() }
+                // Clean temporary per-part caches ONLY after part MP4 is verified on disk
+                if (partFile.exists() && partFile.length() > 50_000L) {
+                    runCatching { File(dir, "render_work").deleteRecursively() }
+                    runCatching { File(dir, "stage1_tmp").deleteRecursively() }
+                    runCatching { File(dir, "tts").deleteRecursively() }
+                    runCatching { File(dir, ".diarize_ckpt").deleteRecursively() }
+                    runCatching { partSpeechWavFile(dir, pIdx).delete() }
+                }
 
                 // Brief API key cooldown before automatically advancing to the next 10-minute part
                 if (pIdx + 1 < partCount && cooldownSecondsBetweenParts > 0) {
@@ -753,6 +965,12 @@ class PipelineOrchestrator(
 
             val finalProject = db.projectDao().getById(projectId) ?: initialProject
             if (autoMergeFullVideo && renderedParts.size > 1) {
+                StoragePreflightChecker.requireSpace(
+                    dir = dir,
+                    requiredBytes = StoragePreflightChecker.estimateMergeRequiredBytes(renderedParts),
+                    operationLabel = "Merge ${renderedParts.size} Parts"
+                )
+                PipelineCheckpointStore.update(dir) { it.copy(stage = ProjectPipelineCheckpoint.STAGE_MERGE) }
                 report(4, "Merging ${renderedParts.size}/$partCount parts into full video (lossless)...", 95)
                 val fullOut = File(dir, "JiroCap_${finalProject.id.take(6)}_Full_${System.currentTimeMillis()}.mp4")
                 Mp4LosslessMerger.mergeChunks(renderedParts, fullOut)
@@ -763,6 +981,7 @@ class PipelineOrchestrator(
                         updatedAtMs = System.currentTimeMillis()
                     )
                 )
+                PipelineCheckpointStore.update(dir) { it.copy(stage = ProjectPipelineCheckpoint.STAGE_DONE) }
                 keepServiceRunning = false
                 finish(4, "Auto 10-Min ပြီးပါပြီ (${renderedParts.size}/$partCount ပိုင်း + Full Video Gallery သိမ်းပြီး)")
             } else {
@@ -782,7 +1001,12 @@ class PipelineOrchestrator(
 
     suspend fun resetAutoPartsProgress(projectId: String) = withContext(Dispatchers.IO) {
         val project = db.projectDao().getById(projectId) ?: return@withContext
-        runCatching { File(projectDir(projectId), "auto_parts").deleteRecursively() }
+        val dir = projectDir(projectId)
+        runCatching { File(dir, "auto_parts").deleteRecursively() }
+        runCatching { File(dir, "tts").deleteRecursively() }
+        runCatching { File(dir, "stage1_tmp").deleteRecursively() }
+        runCatching { File(dir, ".diarize_ckpt").deleteRecursively() }
+        PipelineCheckpointStore.clear(dir)
         db.projectDao().update(
             project.copy(
                 contextMemoryJson = StoryMemoryBridge.clearCompletedParts(project.contextMemoryJson),
@@ -797,9 +1021,15 @@ class PipelineOrchestrator(
      * Post-review completion: after user edits Script in Step 3, runs TTS Voice -> GPU Render & Gallery save.
      */
     suspend fun runVoiceAndRender(projectId: String, partIndex: Int? = null) {
-        runVoiceSynthesis(projectId)
-        if (_progress.value.error != null) return
-        runRenderAndExport(projectId, saveToGallery = true, partIndex = partIndex)
+        keepServiceRunning = true
+        try {
+            runVoiceSynthesis(projectId)
+            if (_progress.value.error != null) return
+            keepServiceRunning = false
+            runRenderAndExport(projectId, saveToGallery = true, partIndex = partIndex)
+        } finally {
+            keepServiceRunning = false
+        }
     }
 
     /**
@@ -807,12 +1037,18 @@ class PipelineOrchestrator(
      */
     suspend fun runScriptForReview(projectId: String, partIndex: Int? = null): Boolean {
         val project = db.projectDao().getById(projectId) ?: return false
-        val existingSegments = db.segmentDao().getByProject(projectId)
-        if (project.mode() != WorkflowMode.ORIGINAL_RECAP && existingSegments.isEmpty()) {
-            runExtractAudioOrOcr(projectId, useOcr = false, partIndex = partIndex)
-            if (_progress.value.error != null) return false
+        keepServiceRunning = true
+        try {
+            val existingSegments = db.segmentDao().getByProject(projectId)
+            if (project.mode() != WorkflowMode.ORIGINAL_RECAP && existingSegments.isEmpty()) {
+                runExtractAudioOrOcr(projectId, useOcr = false, partIndex = partIndex)
+                if (_progress.value.error != null) return false
+            }
+            keepServiceRunning = false
+            runScriptGeneration(projectId, forceReanalyzeVideo = false, partIndex = partIndex)
+            return _progress.value.error == null
+        } finally {
+            keepServiceRunning = false
         }
-        runScriptGeneration(projectId, forceReanalyzeVideo = false, partIndex = partIndex)
-        return _progress.value.error == null
     }
 }

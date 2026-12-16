@@ -17,6 +17,8 @@ import com.jirocap.app.engine.audio.AudioExtractor
 import com.jirocap.app.util.DiagnosticsLogger
 import com.jirocap.app.util.TaskPauseController
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -35,6 +37,18 @@ data class Stage1ClipCharacter(
 data class Stage1ClipResult(
     val beats: List<SegmentEntity>,
     val characters: List<Stage1ClipCharacter>
+)
+
+internal data class Stage23Checkpoint(
+    val allBeats: List<SegmentEntity> = emptyList(),
+    val cast: List<CastCharacter> = emptyList()
+)
+
+internal data class Stage4BatchCheckpoint(
+    val units: Map<String, String> = emptyMap(),
+    val statuses: Map<String, String> = emptyMap(),
+    val nextContinuityState: ContinuityState = ContinuityState(),
+    val tailText: String = ""
 )
 
 data class Stage2CastingResult(
@@ -611,12 +625,60 @@ object OriginalRecapEngine {
                     endMs = clipEndMs
                 )
                 if (wav.exists() && wav.length() in 100L..4_500_000L) {
-                    InlineMediaPart("audio/wav", Base64.encodeToString(wav.readBytes(), Base64.NO_WRAP))
+                    InlineMediaPart("audio/wav", HttpClientProvider.encodeBase64(wav.readBytes()))
                 } else null
             } finally {
                 runCatching { wav.delete() }
             }
         }.getOrNull()
+    }
+
+    internal fun saveStage1ClipCheckpoint(ckptDir: File, clipIdx: Int, result: Stage1ClipResult) {
+        runCatching {
+            ckptDir.mkdirs()
+            HttpClientProvider.writeBytesAtomically(
+                File(ckptDir, "stage1_clip_$clipIdx.json"),
+                gson.toJson(result).toByteArray(Charsets.UTF_8)
+            )
+        }
+    }
+
+    internal fun loadStage1ClipCheckpoint(ckptDir: File, clipIdx: Int): Stage1ClipResult? {
+        val f = File(ckptDir, "stage1_clip_$clipIdx.json")
+        if (!f.exists() || f.length() < 4L) return null
+        return runCatching { gson.fromJson(f.readText(Charsets.UTF_8), Stage1ClipResult::class.java) }.getOrNull()
+    }
+
+    internal fun saveStage23Checkpoint(ckptDir: File, ckpt: Stage23Checkpoint) {
+        runCatching {
+            ckptDir.mkdirs()
+            HttpClientProvider.writeBytesAtomically(
+                File(ckptDir, "stage23_ckpt.json"),
+                gson.toJson(ckpt).toByteArray(Charsets.UTF_8)
+            )
+        }
+    }
+
+    internal fun loadStage23Checkpoint(ckptDir: File): Stage23Checkpoint? {
+        val f = File(ckptDir, "stage23_ckpt.json")
+        if (!f.exists() || f.length() < 4L) return null
+        return runCatching { gson.fromJson(f.readText(Charsets.UTF_8), Stage23Checkpoint::class.java) }.getOrNull()
+    }
+
+    internal fun saveStage4BatchCheckpoint(ckptDir: File, batchIdx: Int, ckpt: Stage4BatchCheckpoint) {
+        runCatching {
+            ckptDir.mkdirs()
+            HttpClientProvider.writeBytesAtomically(
+                File(ckptDir, "stage4_batch_$batchIdx.json"),
+                gson.toJson(ckpt).toByteArray(Charsets.UTF_8)
+            )
+        }
+    }
+
+    internal fun loadStage4BatchCheckpoint(ckptDir: File, batchIdx: Int): Stage4BatchCheckpoint? {
+        val f = File(ckptDir, "stage4_batch_$batchIdx.json")
+        if (!f.exists() || f.length() < 4L) return null
+        return runCatching { gson.fromJson(f.readText(Charsets.UTF_8), Stage4BatchCheckpoint::class.java) }.getOrNull()
     }
 
     suspend fun runFull4StagePipeline(
@@ -636,13 +698,22 @@ object OriginalRecapEngine {
         workDir: File? = null,
         onProgress: (String, Int) -> Unit
     ): Triple<List<SegmentEntity>, List<CastCharacter>, List<ContinuityState>> {
+        val scopeHash = "${projectId}_${rangeStartMs}_${rangeEndMs}_${config.budgetMode.id}_${config.tellingStyle.id}_${config.pov.id}"
+            .hashCode().toUInt().toString(16)
+        val ckptDir = workDir?.let { File(it, "ckpt_$scopeHash").apply { mkdirs() } }
+
         val allBeats: MutableList<SegmentEntity>
         val cast: List<CastCharacter>
 
+        val diskStage23 = ckptDir?.let(::loadStage23Checkpoint)?.takeIf { it.allBeats.isNotEmpty() }
         if (cachedStage1Beats.isNotEmpty()) {
             DiagnosticsLogger.log("OriginalRecap", "Smart Cache hit: reusing ${cachedStage1Beats.size} Stage 1 beats (skipping Gemini video watch)")
             allBeats = cachedStage1Beats.toMutableList()
             cast = cachedCast.ifEmpty { priorCast }
+        } else if (diskStage23 != null) {
+            DiagnosticsLogger.log("OriginalRecap", "Resumed Stage 1-3 disk checkpoint (${diskStage23.allBeats.size} beats, ${diskStage23.cast.size} cast)")
+            allBeats = diskStage23.allBeats.toMutableList()
+            cast = diskStage23.cast.ifEmpty { priorCast }
         } else {
             val effectiveStart = rangeStartMs.coerceIn(0L, durationMs.coerceAtLeast(0L))
             val effectiveEnd = rangeEndMs.coerceIn((effectiveStart + 1_000L).coerceAtMost(durationMs.coerceAtLeast(1_000L)), durationMs.coerceAtLeast(1_000L))
@@ -668,20 +739,44 @@ object OriginalRecapEngine {
             }
 
             for (clipIdx in 0 until totalClips) {
+                currentCoroutineContext().ensureActive()
                 TaskPauseController.awaitIfPaused()
                 val startMs = (effectiveStart + clipIdx * CLIP_WINDOW_MS - if (clipIdx > 0) CLIP_OVERLAP_MS else 0L).coerceAtLeast(effectiveStart)
                 val endMs = (effectiveStart + (clipIdx + 1) * CLIP_WINDOW_MS).coerceAtMost(effectiveEnd)
-                onProgress("Stage 1: Analyzing clip ${clipIdx + 1}/$totalClips (55s audio + frames)...", (clipIdx * 35) / totalClips)
 
-                val mediaParts = mutableListOf<InlineMediaPart>()
-                extractClipAudioPart(videoPath, startMs, endMs, workDir, clipIdx)?.let { mediaParts += it }
-                mediaParts += extractClipKeyframes(videoPath, startMs, endMs, maxFrames = 10)
+                val cachedClip = ckptDir?.let { loadStage1ClipCheckpoint(it, clipIdx) }
+                val parsed = if (cachedClip != null && cachedClip.beats.isNotEmpty()) {
+                    onProgress("Stage 1: Resumed clip ${clipIdx + 1}/$totalClips (cached)...", (clipIdx * 35) / totalClips)
+                    cachedClip
+                } else {
+                    onProgress("Stage 1: Analyzing clip ${clipIdx + 1}/$totalClips (55s audio + frames)...", (clipIdx * 35) / totalClips)
+                    val mediaParts = mutableListOf<InlineMediaPart>()
+                    try {
+                        extractClipAudioPart(videoPath, startMs, endMs, workDir, clipIdx)?.let { mediaParts += it }
+                        mediaParts += extractClipKeyframes(videoPath, startMs, endMs, maxFrames = 10)
 
-                val recent = rawBeatsWithClip.takeLast(5).map { it.second }
-                val refSlice = sliceReferenceCuesForClip(referenceSrtCues, startMs, endMs)
-                val prompt = buildStage1ClipPrompt(startMs, endMs - startMs, recent, rollingMemory.toString(), refSlice)
-                val raw = LlmTranslationEngine.generateText(prompt, settings, mediaParts = mediaParts, requireGemini = true)
-                val parsed = parseStage1ClipJson(raw, startMs, projectId)
+                        val recent = rawBeatsWithClip.takeLast(5).map { it.second }
+                        val refSlice = sliceReferenceCuesForClip(referenceSrtCues, startMs, endMs)
+                        val prompt = buildStage1ClipPrompt(startMs, endMs - startMs, recent, rollingMemory.toString(), refSlice)
+                        var clipResult = Stage1ClipResult(emptyList(), emptyList())
+                        repeat(2) { attempt ->
+                            val raw = LlmTranslationEngine.generateText(prompt, settings, mediaParts = mediaParts, requireGemini = true)
+                            clipResult = parseStage1ClipJson(raw, startMs, projectId)
+                            if (clipResult.beats.isNotEmpty()) return@repeat
+                            if (attempt == 0) {
+                                DiagnosticsLogger.warn("OriginalRecap", "Stage 1 clip ${clipIdx + 1} returned empty JSON, retrying...")
+                            }
+                        }
+                        if (ckptDir != null && clipResult.beats.isNotEmpty()) {
+                            saveStage1ClipCheckpoint(ckptDir, clipIdx, clipResult)
+                        }
+                        clipResult
+                    } finally {
+                        // Drop Base64 audio + JPEG references immediately after each clip call
+                        mediaParts.clear()
+                    }
+                }
+
                 clipChars[clipIdx] = parsed.characters
 
                 // De-duplicate overlapped beats by startMs proximity while preserving clipIdx for Stage 2 remapping
@@ -707,8 +802,17 @@ object OriginalRecapEngine {
 
             onProgress("Stage 2: Cross-Clip Casting Editor...", 45)
             val castPrompt = buildStage2CastingPrompt(priorCast, clipChars)
-            val castRaw = LlmTranslationEngine.generateText(castPrompt, settings)
-            val castRes = parseStage2CastingJson(castRaw)
+            var castRes = Stage2CastingResult(emptyList(), emptyMap())
+            repeat(2) { attempt ->
+                val castRaw = LlmTranslationEngine.generateText(castPrompt, settings)
+                castRes = parseStage2CastingJson(castRaw)
+                if (castRes.cast.isNotEmpty() || castRes.mapping.isNotEmpty() || clipChars.values.all { it.isEmpty() }) {
+                    return@repeat
+                }
+                if (attempt == 0) {
+                    DiagnosticsLogger.warn("OriginalRecap", "Stage 2 casting returned empty JSON, retrying...")
+                }
+            }
             // Merge priorCast + newly discovered cast so locked Burmese names from previous part are preserved
             val mergedCast = LinkedHashMap<String, CastCharacter>()
             priorCast.forEach { mergedCast[it.castId] = it }
@@ -725,9 +829,20 @@ object OriginalRecapEngine {
 
             onProgress("Stage 3: Beat Importance Scoring (1-5)...", 58)
             val scorePrompt = buildStage3ScoringPrompt(allBeats, cast)
-            val scoreRaw = LlmTranslationEngine.generateText(scorePrompt, settings)
-            val scores = parseStage3ScoresJson(scoreRaw)
+            var scores = emptyMap<String, Int>()
+            repeat(2) { attempt ->
+                val scoreRaw = LlmTranslationEngine.generateText(scorePrompt, settings)
+                scores = parseStage3ScoresJson(scoreRaw)
+                if (scores.isNotEmpty() || allBeats.isEmpty()) return@repeat
+                if (attempt == 0) {
+                    DiagnosticsLogger.warn("OriginalRecap", "Stage 3 scoring returned empty JSON, retrying...")
+                }
+            }
             allBeats.replaceAll { b -> b.copy(importanceScore = scores[b.beatId] ?: 3) }
+
+            if (ckptDir != null && allBeats.isNotEmpty()) {
+                saveStage23Checkpoint(ckptDir, Stage23Checkpoint(allBeats = allBeats.toList(), cast = cast))
+            }
         }
 
         // Apply non-destructive Stage 3 budget filter (keeps all Stage 1 beats, marking pruned ones isSkipped=true)
@@ -740,12 +855,38 @@ object OriginalRecapEngine {
         val batchSize = 14
         val chunks = activeBeats.chunked(batchSize)
         for ((bIdx, batch) in chunks.withIndex()) {
+            currentCoroutineContext().ensureActive()
             TaskPauseController.awaitIfPaused()
+
+            val cachedBatch = ckptDir?.let { loadStage4BatchCheckpoint(it, bIdx) }
+            if (cachedBatch != null && batch.all { !cachedBatch.units[it.beatId].isNullOrBlank() }) {
+                onProgress("Stage 4: Resumed batch ${bIdx + 1}/${chunks.size} (cached)...", 65 + (bIdx * 30) / chunks.size.coerceAtLeast(1))
+                batch.forEach { beat ->
+                    val txt = cachedBatch.units[beat.beatId].orEmpty()
+                    val st = cachedBatch.statuses[beat.beatId] ?: SegmentStatus.TRANSLATED.name
+                    writtenByBeatId[beat.beatId] = txt to st
+                }
+                if (cachedBatch.nextContinuityState.recap.isNotBlank()) {
+                    ledger += cachedBatch.nextContinuityState
+                }
+                if (cachedBatch.tailText.isNotBlank()) {
+                    tailText = cachedBatch.tailText
+                }
+                continue
+            }
+
             onProgress("Stage 4: Writing Burmese narration ${bIdx + 1}/${chunks.size}...", 65 + (bIdx * 30) / chunks.size.coerceAtLeast(1))
             val nextContext = chunks.getOrNull(bIdx + 1)?.take(3).orEmpty()
             val prompt = buildStage4NarratorPrompt(batch, cast, ledger, tailText, config, nextContext)
-            val raw = LlmTranslationEngine.generateText(prompt, settings)
-            val parsed = parseStage4BatchJson(raw)
+            var parsed = Stage4BatchResult(emptyMap(), ContinuityState())
+            repeat(2) { attempt ->
+                val raw = LlmTranslationEngine.generateText(prompt, settings)
+                parsed = parseStage4BatchJson(raw)
+                if (parsed.units.isNotEmpty()) return@repeat
+                if (attempt == 0) {
+                    DiagnosticsLogger.warn("OriginalRecap", "Stage 4 batch ${bIdx + 1} returned empty JSON, retrying...")
+                }
+            }
             val accepted = LinkedHashMap<String, String>()
             val rejected = LinkedHashMap<String, String>()
             val batchInitialPrev: String? = tailText.ifBlank { null }
@@ -776,16 +917,32 @@ object OriginalRecapEngine {
                 }
             }
             val batchFinalTexts = mutableListOf<String>()
+            val batchUnitsOut = LinkedHashMap<String, String>()
+            val batchStatusesOut = LinkedHashMap<String, String>()
             batch.forEach { beat ->
                 val text = accepted[beat.beatId].orEmpty().ifBlank { parsed.units[beat.beatId].orEmpty() }
                 val status = if (text.isNotBlank()) SegmentStatus.TRANSLATED.name else SegmentStatus.ERROR.name
                 writtenByBeatId[beat.beatId] = text to status
+                batchUnitsOut[beat.beatId] = text
+                batchStatusesOut[beat.beatId] = status
                 if (text.isNotBlank()) batchFinalTexts += text
             }
             if (parsed.nextContinuityState.recap.isNotBlank()) {
                 ledger += parsed.nextContinuityState
             }
             tailText = batchFinalTexts.takeLast(2).joinToString(" ").trim()
+            if (ckptDir != null && batchFinalTexts.isNotEmpty()) {
+                saveStage4BatchCheckpoint(
+                    ckptDir,
+                    bIdx,
+                    Stage4BatchCheckpoint(
+                        units = batchUnitsOut,
+                        statuses = batchStatusesOut,
+                        nextContinuityState = parsed.nextContinuityState,
+                        tailText = tailText
+                    )
+                )
+            }
         }
 
         val finalAllBeats = allTaggedBeats.mapIndexed { idx, beat ->
