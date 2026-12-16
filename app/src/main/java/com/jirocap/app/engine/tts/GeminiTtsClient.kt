@@ -202,9 +202,8 @@ object GeminiTtsClient {
 
     internal fun extractAudioBase64FromResponse(body: String): String {
         val cleaned = LlmTranslationEngine.extractJsonBlock(body)
-        val root = (LlmTranslationEngine.parseJsonLenient(body)
-            ?: LlmTranslationEngine.parseJsonLenient(cleaned))
-            ?.takeIf { it.isJsonObject }?.asJsonObject
+        val root = LlmTranslationEngine.parseJsonLenient(cleaned)?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: LlmTranslationEngine.parseJsonLenient(body)?.takeIf { it.isJsonObject }?.asJsonObject
             ?: throw IllegalStateException("Gemini TTS returned invalid or non-object JSON")
         val candidates = root.get("candidates")?.takeIf { it.isJsonArray }?.asJsonArray
             ?: throw IllegalStateException("Gemini TTS candidates missing")

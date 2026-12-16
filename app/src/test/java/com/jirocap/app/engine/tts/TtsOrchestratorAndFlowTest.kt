@@ -338,10 +338,10 @@ class TtsOrchestratorAndFlowTest {
             makeSeg(3, "Line three")
         )
 
-        val edgeCalls = mutableListOf<Int>()
-        val geminiCalls = mutableListOf<Pair<Int, String>>()
-        val naraCalls = mutableListOf<Pair<Int, String>>()
-        val persisted = mutableListOf<SegmentEntity>()
+        val edgeCalls = java.util.Collections.synchronizedList(mutableListOf<Int>())
+        val geminiCalls = java.util.Collections.synchronizedList(mutableListOf<Pair<Int, String>>())
+        val naraCalls = java.util.Collections.synchronizedList(mutableListOf<Pair<Int, String>>())
+        val persisted = java.util.Collections.synchronizedList(mutableListOf<SegmentEntity>())
 
         val result = TtsOrchestrator.synthesizeParallelClassicInternal(
             ttsDir = ttsDir,

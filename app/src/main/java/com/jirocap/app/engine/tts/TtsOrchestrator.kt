@@ -895,7 +895,8 @@ object TtsOrchestrator {
         onSegmentReady: suspend (SegmentEntity) -> Unit,
         onProgress: (String, Int) -> Unit
     ): List<SegmentEntity> {
-        var activeEngine = TtsEngineType.fromId(config.ttsEngineId)
+        val initialEngine = TtsEngineType.fromId(config.ttsEngineId)
+        var activeEngine = initialEngine
         val activeIndices = allSegments.indices.filter { !allSegments[it].isSkipped && allSegments[it].burmeseText.isNotBlank() }
         if (activeIndices.isEmpty()) return allSegments
 
@@ -1143,6 +1144,18 @@ object TtsOrchestrator {
                             }
                             EdgeFallbackEngine.NONE -> throw err
                         }
+                    } else if (initialEngine == TtsEngineType.EDGE_TTS && activeEngine == TtsEngineType.GEMINI_TTS) {
+                        val clientForCheck = fallbackNaraClient ?: NaraTtsClient(context).also { fallbackNaraClient = it }
+                        val installedNara = clientForCheck.installedVoiceKeys()
+                        val naraVoice = pickNaraFallbackVoice(installedNara, rawVoice, seg.speakerGender)
+                        DiagnosticsLogger.warn("TTS", "Gemini fallback failed (${err.message}) -> cascading to Nara Offline ($naraVoice)")
+                        activeEngine = TtsEngineType.NARA_OFFLINE
+                        wavFile = cacheFileFor(ttsDir, TtsEngineType.NARA_OFFLINE, seg, naraVoice, config.ttsRatePercent, config.ttsPitchHz, SynthesisFlowMode.CLASSIC)
+                        if (!clientForCheck.isVoiceInstalled(naraVoice)) {
+                            clientForCheck.ensureModelDownloaded(naraVoice)
+                        }
+                        val speed = (1.0f + (config.ttsRatePercent / 100f)).coerceIn(0.75f, 1.35f)
+                        clientForCheck.synthesizeToWav(seg.burmeseText, naraVoice, speed = speed, outWavFile = wavFile)
                     } else {
                         throw err
                     }
@@ -1294,6 +1307,18 @@ object TtsOrchestrator {
                                 }
                                 EdgeFallbackEngine.NONE -> throw err
                             }
+                        } else if (initialEngine == TtsEngineType.EDGE_TTS && segEngine == TtsEngineType.GEMINI_TTS) {
+                            val installedNara = runCatching { installedNaraVoicesProvider() }.getOrDefault(emptySet())
+                            val naraVoice = pickNaraFallbackVoice(installedNara, rawVoice, seg.speakerGender)
+                            switchedFallbackEngine.set(TtsEngineType.NARA_OFFLINE)
+                            DiagnosticsLogger.warn(
+                                "TTS",
+                                "Gemini fallback failed (${err.message}) -> cascading parallel worker to Nara Offline ($naraVoice)"
+                            )
+                            segEngine = TtsEngineType.NARA_OFFLINE
+                            resolvedVoice = naraVoice
+                            wavFile = cacheFileFor(ttsDir, segEngine, seg, resolvedVoice, config.ttsRatePercent, config.ttsPitchHz, SynthesisFlowMode.CLASSIC)
+                            naraSynthFn(seg, resolvedVoice, wavFile)
                         } else {
                             throw err
                         }
