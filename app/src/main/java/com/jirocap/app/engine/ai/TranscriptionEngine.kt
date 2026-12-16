@@ -1,6 +1,5 @@
 package com.jirocap.app.engine.ai
 
-import android.util.Base64
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.jirocap.app.data.local.SegmentEntity
@@ -8,7 +7,9 @@ import com.jirocap.app.data.local.SegmentStatus
 import com.jirocap.app.data.settings.AppSettings
 import com.jirocap.app.engine.audio.AudioPcmDsp
 import com.jirocap.app.util.DiagnosticsLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -18,8 +19,10 @@ import java.io.File
 import kotlin.math.max
 
 object TranscriptionEngine {
-    private const val MAX_GEMINI_AUDIO_BYTES = 9_500_000L
-    private const val GEMINI_AUDIO_WINDOW_MS = 240_000L // 4-min mono 16kHz WAV (~7.68 MB) stays well below 20MB limit
+    private const val MAX_GEMINI_AUDIO_BYTES = 6_500_000L
+    private const val GEMINI_AUDIO_WINDOW_MS = 180_000L // 3-min mono 16kHz WAV (~5.76 MB) trims heap spikes
+    private const val MAX_GROQ_WAV_BYTES = 20_000_000L
+    private const val GROQ_WAV_WINDOW_MS = 480_000L // 8-min mono 16kHz WAV (~15.36 MB) under Groq 25MB limit
     private val segmentLineFallbackRegex = Regex(
         """["']?start["']?\s*:\s*(-?\d+(?:\.\d+)?)\s*,\s*["']?end["']?\s*:\s*(-?\d+(?:\.\d+)?)\s*,\s*["']?text["']?\s*:\s*"([\s\S]*)"\s*\}?\s*$"""
     )
@@ -29,6 +32,15 @@ object TranscriptionEngine {
     private val ytBareTimeRegex = Regex("""^\s*\[?(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:[,.](\d{1,3}))?\]?\s*$""")
     private val htmlOrVttTagRegex = Regex("""<[^>]+>""")
     private val noSpaceJoinSuffixes = setOf("n't", "'ll", "'re", "'ve", "'m", "'s", "'d")
+
+    private class MalformedTranscriptJsonException(message: String) : IllegalStateException(message)
+
+    private fun executeOkHttp(request: Request, preferHttp11: Boolean): Pair<Int, String> {
+        val client = HttpClientProvider.clientForAttempt(preferHttp11 = preferHttp11, longRunningCall = false)
+        client.newCall(request).execute().use { resp ->
+            return resp.code to resp.body?.string().orEmpty()
+        }
+    }
 
     /**
      * Universal subtitle/transcript importer supporting:
@@ -284,65 +296,198 @@ object TranscriptionEngine {
         settings: AppSettings,
         offsetMs: Long = 0L
     ): List<SegmentEntity> = withContext(Dispatchers.IO) {
-        if (settings.groqApiKey.isNotBlank() && audioFile.length() < 24_000_000L) {
-            runCatching { transcribeWithGroqWhisper(audioFile, projectId, settings.groqApiKey, offsetMs) }
-                .getOrNull()?.takeIf { it.isNotEmpty() }?.let { return@withContext it }
-        }
-        transcribeWithGeminiAudio(audioFile, projectId, settings, offsetMs)
+        transcribeAudioFileInternal(
+            audioFile = audioFile,
+            projectId = projectId,
+            settings = settings,
+            offsetMs = offsetMs
+        )
     }
 
-    private fun transcribeWithGroqWhisper(
+    internal suspend fun transcribeAudioFileInternal(
+        audioFile: File,
+        projectId: String,
+        settings: AppSettings,
+        offsetMs: Long = 0L,
+        groqExecutor: suspend (Request, Boolean) -> Pair<Int, String> = ::executeOkHttp,
+        geminiTextFn: suspend (String, AppSettings, List<InlineMediaPart>) -> String = { p, s, m ->
+            LlmTranslationEngine.generateText(p, s, mediaParts = m, requireGemini = true)
+        },
+        delayFn: suspend (Long) -> Unit = { delay(it) }
+    ): List<SegmentEntity> {
+        val canAttemptGroq = settings.groqApiKey.isNotBlank() &&
+            (audioFile.length() < MAX_GROQ_WAV_BYTES || audioFile.extension.equals("wav", ignoreCase = true))
+        if (canAttemptGroq) {
+            try {
+                val segs = transcribeWithGroqWhisper(
+                    audioFile = audioFile,
+                    projectId = projectId,
+                    apiKey = settings.groqApiKey,
+                    offsetMs = offsetMs,
+                    httpExecutor = groqExecutor,
+                    delayFn = delayFn
+                )
+                if (segs.isNotEmpty()) return segs
+                DiagnosticsLogger.warn("Transcribe", "Groq Whisper returned 0 segments -> falling back to Gemini Audio")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                DiagnosticsLogger.warn(
+                    "Transcribe",
+                    "Groq Whisper failed (${err.message}) -> falling back to Gemini Audio",
+                    err
+                )
+            }
+        } else if (settings.groqApiKey.isNotBlank()) {
+            DiagnosticsLogger.info(
+                "Transcribe",
+                "Audio ${audioFile.name} (${audioFile.length() / 1_048_576}MB non-WAV) exceeds Groq limit -> using Gemini Audio"
+            )
+        }
+        return transcribeWithGeminiAudio(
+            audioFile = audioFile,
+            projectId = projectId,
+            settings = settings,
+            offsetMs = offsetMs,
+            geminiTextFn = geminiTextFn,
+            delayFn = delayFn
+        )
+    }
+
+    internal suspend fun transcribeWithGroqWhisper(
         audioFile: File,
         projectId: String,
         apiKey: String,
-        offsetMs: Long
+        offsetMs: Long,
+        httpExecutor: suspend (Request, Boolean) -> Pair<Int, String> = ::executeOkHttp,
+        delayFn: suspend (Long) -> Unit = { delay(it) }
     ): List<SegmentEntity> {
-        val body = MultipartBody.Builder()
-            .setType(MultipartBody.FORM)
-            .addFormDataPart("file", audioFile.name, audioFile.asRequestBody("audio/wav".toMediaType()))
-            .addFormDataPart("model", "whisper-large-v3-turbo")
-            .addFormDataPart("response_format", "verbose_json")
-            .build()
-        val req = Request.Builder()
-            .url("https://api.groq.com/openai/v1/audio/transcriptions")
-            .addHeader("Authorization", "Bearer $apiKey")
-            .post(body)
-            .build()
-        HttpClientProvider.defaultClient.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) throw IllegalStateException("Groq Whisper HTTP ${resp.code}: ${raw.take(200)}")
-            val root = LlmTranslationEngine.parseJsonLenient(raw)?.takeIf { it.isJsonObject }?.asJsonObject
-                ?: return emptyList()
-            val arr = root.get("segments")?.takeIf { it.isJsonArray }?.asJsonArray ?: return emptyList()
-            val out = mutableListOf<SegmentEntity>()
-            for (el in arr) {
-                if (!el.isJsonObject) continue
-                val o = el.asJsonObject
-                val startSec = o.get("start").asDoubleOrNull() ?: continue
-                val endSec = o.get("end").asDoubleOrNull() ?: (startSec + 1.0)
-                val sMs = offsetMs + (startSec * 1000.0).toLong().coerceAtLeast(0L)
-                val eMs = offsetMs + (endSec * 1000.0).toLong().coerceAtLeast(0L)
-                val text = o.get("text").asStringOrNull()?.trim().orEmpty()
-                if (text.isBlank()) continue
-                out += SegmentEntity(
-                    projectId = projectId,
-                    orderIndex = out.size,
-                    beatId = "L${out.size + 1}",
-                    startMs = sMs,
-                    endMs = eMs.coerceAtLeast(sMs + 300L),
-                    originalText = text,
-                    status = SegmentStatus.TRANSCRIBED.name
-                )
+        val totalDurationMs = if (audioFile.extension.equals("wav", ignoreCase = true)) {
+            AudioPcmDsp.readWavDurationMs(audioFile)
+        } else 0L
+
+        if (audioFile.extension.equals("wav", ignoreCase = true) &&
+            audioFile.length() > MAX_GROQ_WAV_BYTES &&
+            totalDurationMs > 0L
+        ) {
+            val allSegments = mutableListOf<SegmentEntity>()
+            var winStart = 0L
+            var winIdx = 0
+            while (winStart < totalDurationMs) {
+                val winEnd = minOf(totalDurationMs, winStart + GROQ_WAV_WINDOW_MS)
+                val tempWav = File(audioFile.parentFile, ".groq_win_${winIdx++}.wav")
+                try {
+                    HttpClientProvider.writeToFileAtomically(tempWav) { tmp ->
+                        AudioPcmDsp.sliceWavFileMono(audioFile, winStart, winEnd, tmp)
+                    }
+                    if (tempWav.exists() && tempWav.length() > 44L) {
+                        allSegments += transcribeSingleGroqChunk(
+                            audioFile = tempWav,
+                            projectId = projectId,
+                            apiKey = apiKey,
+                            offsetMs = offsetMs + winStart,
+                            httpExecutor = httpExecutor,
+                            delayFn = delayFn
+                        )
+                    }
+                } finally {
+                    runCatching { tempWav.delete() }
+                }
+                winStart = winEnd
             }
-            return out
+            return allSegments.mapIndexed { idx, seg ->
+                seg.copy(orderIndex = idx, beatId = "L${idx + 1}")
+            }
         }
+
+        return transcribeSingleGroqChunk(
+            audioFile = audioFile,
+            projectId = projectId,
+            apiKey = apiKey,
+            offsetMs = offsetMs,
+            httpExecutor = httpExecutor,
+            delayFn = delayFn
+        )
+    }
+
+    private suspend fun transcribeSingleGroqChunk(
+        audioFile: File,
+        projectId: String,
+        apiKey: String,
+        offsetMs: Long,
+        httpExecutor: suspend (Request, Boolean) -> Pair<Int, String>,
+        delayFn: suspend (Long) -> Unit
+    ): List<SegmentEntity> {
+        val mediaType = when (audioFile.extension.lowercase()) {
+            "mp3" -> "audio/mpeg"
+            "m4a", "mp4" -> "audio/mp4"
+            else -> "audio/wav"
+        }.toMediaType()
+        var preferHttp11 = false
+
+        val raw = NetworkRetryPolicy.retrySuspendWithBackoff(
+            tag = "GroqWhisper",
+            maxAttempts = 3,
+            baseDelayMs = 800L,
+            maxDelayMs = 6_000L,
+            delayFn = delayFn,
+            onBeforeRetry = { _, err, kind, _ ->
+                if (kind == HttpFailureKind.TRANSIENT_IO || NetworkRetryPolicy.isConnectionResetOrIo(err)) {
+                    preferHttp11 = true
+                }
+            }
+        ) {
+            val body = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart("file", audioFile.name, audioFile.asRequestBody(mediaType))
+                .addFormDataPart("model", "whisper-large-v3-turbo")
+                .addFormDataPart("response_format", "verbose_json")
+                .build()
+            val req = Request.Builder()
+                .url("https://api.groq.com/openai/v1/audio/transcriptions")
+                .addHeader("Authorization", "Bearer $apiKey")
+                .post(body)
+                .build()
+            val (code, respBody) = httpExecutor(req, preferHttp11)
+            if (code !in 200..299) {
+                throw HttpStatusException(code, respBody, "Groq Whisper HTTP $code: ${respBody.take(200)}")
+            }
+            respBody
+        }
+
+        val root = LlmTranslationEngine.parseJsonLenient(raw)?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: return emptyList()
+        val arr = root.get("segments")?.takeIf { it.isJsonArray }?.asJsonArray ?: return emptyList()
+        val out = mutableListOf<SegmentEntity>()
+        for (el in arr) {
+            if (!el.isJsonObject) continue
+            val o = el.asJsonObject
+            val startSec = o.get("start").asDoubleOrNull() ?: continue
+            val endSec = o.get("end").asDoubleOrNull() ?: (startSec + 1.0)
+            val sMs = offsetMs + (startSec * 1000.0).toLong().coerceAtLeast(0L)
+            val eMs = offsetMs + (endSec * 1000.0).toLong().coerceAtLeast(0L)
+            val text = o.get("text").asStringOrNull()?.trim().orEmpty()
+            if (text.isBlank()) continue
+            out += SegmentEntity(
+                projectId = projectId,
+                orderIndex = out.size,
+                beatId = "L${out.size + 1}",
+                startMs = sMs,
+                endMs = eMs.coerceAtLeast(sMs + 300L),
+                originalText = text,
+                status = SegmentStatus.TRANSCRIBED.name
+            )
+        }
+        return out
     }
 
     private suspend fun transcribeWithGeminiAudio(
         audioFile: File,
         projectId: String,
         settings: AppSettings,
-        offsetMs: Long
+        offsetMs: Long,
+        geminiTextFn: suspend (String, AppSettings, List<InlineMediaPart>) -> String,
+        delayFn: suspend (Long) -> Unit
     ): List<SegmentEntity> {
         val totalDurationMs = if (audioFile.extension.equals("wav", ignoreCase = true)) {
             AudioPcmDsp.readWavDurationMs(audioFile)
@@ -359,13 +504,17 @@ object TranscriptionEngine {
                 val winEnd = minOf(totalDurationMs, winStart + GEMINI_AUDIO_WINDOW_MS)
                 val tempWav = File(audioFile.parentFile, ".transcribe_win_${winIdx++}.wav")
                 try {
-                    AudioPcmDsp.sliceWavFileMono(audioFile, winStart, winEnd, tempWav)
+                    HttpClientProvider.writeToFileAtomically(tempWav) { tmp ->
+                        AudioPcmDsp.sliceWavFileMono(audioFile, winStart, winEnd, tmp)
+                    }
                     if (tempWav.exists() && tempWav.length() > 44L) {
                         val chunkSegs = transcribeSingleAudioChunkWithGemini(
                             audioFile = tempWav,
                             projectId = projectId,
                             settings = settings,
-                            offsetMs = offsetMs + winStart
+                            offsetMs = offsetMs + winStart,
+                            geminiTextFn = geminiTextFn,
+                            delayFn = delayFn
                         )
                         allSegments += chunkSegs
                     }
@@ -379,35 +528,58 @@ object TranscriptionEngine {
             }
         }
 
-        return transcribeSingleAudioChunkWithGemini(audioFile, projectId, settings, offsetMs)
+        return transcribeSingleAudioChunkWithGemini(
+            audioFile = audioFile,
+            projectId = projectId,
+            settings = settings,
+            offsetMs = offsetMs,
+            geminiTextFn = geminiTextFn,
+            delayFn = delayFn
+        )
     }
 
     private suspend fun transcribeSingleAudioChunkWithGemini(
         audioFile: File,
         projectId: String,
         settings: AppSettings,
-        offsetMs: Long
+        offsetMs: Long,
+        geminiTextFn: suspend (String, AppSettings, List<InlineMediaPart>) -> String,
+        delayFn: suspend (Long) -> Unit
     ): List<SegmentEntity> {
         val prompt = """
             Transcribe every spoken word of the attached audio verbatim in its original language.
             Escape all double quotes inside text strings as \" and keep JSON strictly valid.
             Return JSON ONLY: {"segments":[{"start":0.0,"end":3.2,"text":"..."}]} measured from the start of THIS audio file.
         """.trimIndent()
-        val mime = if (audioFile.extension.equals("mp3", true)) "audio/mp3" else "audio/wav"
-        val media = listOf(InlineMediaPart(mime, Base64.encodeToString(audioFile.readBytes(), Base64.NO_WRAP)))
-
-        var lastRaw = ""
-        repeat(2) { attempt ->
-            val raw = LlmTranslationEngine.generateText(prompt, settings, mediaParts = media, requireGemini = true)
-            lastRaw = raw
-            val parsed = tryParseTranscriptSegmentsJson(raw, projectId, offsetMs)
-            if (parsed != null) return parsed
-            DiagnosticsLogger.warn(
-                "Transcribe",
-                "Malformed transcript JSON on attempt ${attempt + 1}, retrying..."
-            )
+        val mime = when (audioFile.extension.lowercase()) {
+            "mp3" -> "audio/mp3"
+            "m4a", "mp4" -> "audio/mp4"
+            else -> "audio/wav"
         }
-        throw IllegalStateException("Transcription returned invalid JSON: ${lastRaw.take(160)}")
+        val media = listOf(InlineMediaPart(mime, HttpClientProvider.encodeBase64(audioFile.readBytes())))
+
+        return NetworkRetryPolicy.retrySuspendWithBackoff(
+            tag = "Transcribe",
+            maxAttempts = 3,
+            baseDelayMs = 600L,
+            maxDelayMs = 4_000L,
+            delayFn = delayFn,
+            shouldRetry = { err, kind ->
+                NetworkRetryPolicy.isRetryable(kind) ||
+                    kind == HttpFailureKind.EMPTY_OR_MALFORMED ||
+                    err is MalformedTranscriptJsonException
+            }
+        ) { attempt ->
+            val raw = geminiTextFn(prompt, settings, media)
+            tryParseTranscriptSegmentsJson(raw, projectId, offsetMs)
+                ?: run {
+                    DiagnosticsLogger.warn(
+                        "Transcribe",
+                        "Malformed transcript JSON on attempt ${attempt + 1}: ${raw.take(120)}"
+                    )
+                    throw MalformedTranscriptJsonException("Transcription returned invalid JSON: ${raw.take(160)}")
+                }
+        }
     }
 
     internal fun parseTranscriptSegmentsJson(

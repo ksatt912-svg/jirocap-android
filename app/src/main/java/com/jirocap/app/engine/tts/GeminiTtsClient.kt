@@ -1,15 +1,19 @@
 package com.jirocap.app.engine.tts
 
-import android.util.Base64
 import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
-import com.google.gson.JsonParser
 import com.jirocap.app.data.settings.AppSettings
 import com.jirocap.app.engine.ai.ApiKeyRotator
+import com.jirocap.app.engine.ai.GeminiModelCatalog
 import com.jirocap.app.engine.ai.HttpClientProvider
+import com.jirocap.app.engine.ai.HttpFailureKind
+import com.jirocap.app.engine.ai.HttpStatusException
+import com.jirocap.app.engine.ai.LlmTranslationEngine
+import com.jirocap.app.engine.ai.NetworkRetryPolicy
 import com.jirocap.app.engine.audio.AudioPcmDsp
 import com.jirocap.app.util.DiagnosticsLogger
+import com.jirocap.app.util.TaskPauseController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -21,12 +25,20 @@ import java.io.File
 
 /**
  * Gemini Native TTS client targeting generateContent AUDIO modality
- * (`gemini-2.5-flash-preview-tts` / `gemini-2.5-pro-preview-tts`),
- * with automatic key rotation on HTTP 429 / 401 / 403 across all configured Gemini keys.
+ * (`gemini-3.8-flash-tts` / `gemini-2.5-flash-preview-tts` / `gemini-2.5-pro-preview-tts`),
+ * with automatic key rotation, transient socket/429/5xx backoff, pool eviction,
+ * lenient JSON parsing, and atomic WAV output writes.
  */
 object GeminiTtsClient {
     private val gson = Gson()
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    private fun executeOkHttp(request: Request, preferHttp11: Boolean): Pair<Int, String> {
+        val client = HttpClientProvider.clientForAttempt(preferHttp11 = preferHttp11, longRunningCall = true)
+        client.newCall(request).execute().use { resp ->
+            return resp.code to resp.body?.string().orEmpty()
+        }
+    }
 
     suspend fun synthesizeToWav(
         text: String,
@@ -35,9 +47,28 @@ object GeminiTtsClient {
         settings: AppSettings,
         outputWav: File
     ): File = withContext(Dispatchers.IO) {
+        synthesizeToWavInternal(
+            text = text,
+            voiceName = voiceName,
+            voiceInstruction = voiceInstruction,
+            settings = settings,
+            outputWav = outputWav
+        )
+    }
+
+    internal suspend fun synthesizeToWavInternal(
+        text: String,
+        voiceName: String = "Kore",
+        voiceInstruction: String = "Read the following Myanmar narration naturally with a steady, clear storyteller pace. Do not add, omit, or translate words:",
+        settings: AppSettings,
+        outputWav: File,
+        httpExecutor: suspend (Request, Boolean) -> Pair<Int, String> = ::executeOkHttp,
+        delayFn: suspend (Long) -> Unit = { delay(it) },
+        nowMsFn: () -> Long = { System.currentTimeMillis() }
+    ): File {
         val keys = settings.geminiKeyList()
         require(keys.isNotEmpty()) { "Gemini TTS အတွက် Gemini API Key လိုပါသည်။" }
-        val models = (listOf(settings.geminiTtsModel) + com.jirocap.app.engine.ai.GeminiModelCatalog.defaultTtsFallbackChain)
+        val models = (listOf(settings.geminiTtsModel) + GeminiModelCatalog.defaultTtsFallbackChain)
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .distinct()
@@ -65,14 +96,32 @@ object GeminiTtsClient {
         val payloadJson = gson.toJson(payload)
 
         var lastErr: Throwable? = null
+        var preferHttp11 = false
+
         for (model in models) {
             val triedKeys = LinkedHashSet<String>()
             var quotaZeroHits = 0
-            val maxAttempts = keys.size.coerceAtLeast(1)
+            val maxAttempts = maxOf(keys.size, 3)
+
             for (attempt in 0 until maxAttempts) {
-                val key = ApiKeyRotator.pickNextKey(keys, model = model, excludeKeys = triedKeys)
+                TaskPauseController.awaitIfPaused()
+                if (triedKeys.size >= keys.size) {
+                    triedKeys.clear()
+                }
+                val waitMs = ApiKeyRotator.earliestWaitMs(
+                    keys = keys,
+                    model = model,
+                    excludeKeys = triedKeys,
+                    nowMs = nowMsFn()
+                )
+                if (waitMs in 1L..5_000L) {
+                    delayFn(waitMs)
+                }
+
+                val key = ApiKeyRotator.pickNextKey(keys, model = model, excludeKeys = triedKeys, nowMs = nowMsFn())
                     ?: keys[attempt % keys.size]
                 triedKeys.add(key)
+
                 val url = "https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$key"
                 val req = Request.Builder()
                     .url(url)
@@ -80,70 +129,99 @@ object GeminiTtsClient {
                     .build()
 
                 try {
-                    HttpClientProvider.longRunning.newCall(req).execute().use { resp ->
-                        val body = resp.body?.string().orEmpty()
-                        if (!resp.isSuccessful) {
-                            when (resp.code) {
-                                429 -> {
-                                    if (ApiKeyRotator.isQuotaZeroError(body)) {
-                                        ApiKeyRotator.markRateLimited(key, model = model, cooldownMs = 1_800_000L)
-                                        quotaZeroHits++
-                                        DiagnosticsLogger.warn("GeminiTTS", "[$model] limit=0, rotating")
-                                    } else {
-                                        ApiKeyRotator.markRateLimited(key, model = model, cooldownMs = 60_000L)
-                                        DiagnosticsLogger.warn("GeminiTTS", "[$model] Key rate-limited (429), rotating")
-                                    }
-                                }
-                                503 -> {
-                                    ApiKeyRotator.markOverloaded(key, model = model, cooldownMs = 15_000L)
-                                    DiagnosticsLogger.warn("GeminiTTS", "[$model] High demand (503), rotating")
-                                }
-                                401, 403 -> {
-                                    ApiKeyRotator.markInvalid(key)
-                                    DiagnosticsLogger.warn("GeminiTTS", "[$model] Key rejected (${resp.code}), rotating")
-                                }
-                                404 -> {
-                                    DiagnosticsLogger.warn("GeminiTTS", "[$model] Model not found (404), trying fallback")
+                    val (code, body) = httpExecutor(req, preferHttp11)
+                    if (code !in 200..299) {
+                        when (code) {
+                            429 -> {
+                                if (ApiKeyRotator.isQuotaZeroError(body)) {
+                                    ApiKeyRotator.markRateLimited(key, model = model, cooldownMs = 1_800_000L, nowMs = nowMsFn())
+                                    quotaZeroHits++
+                                    DiagnosticsLogger.warn("GeminiTTS", "[$model] limit=0, rotating")
+                                } else {
+                                    ApiKeyRotator.markRateLimited(key, model = model, cooldownMs = 60_000L, nowMs = nowMsFn())
+                                    DiagnosticsLogger.warn("GeminiTTS", "[$model] Key rate-limited (429), rotating")
                                 }
                             }
-                            throw IllegalStateException("Gemini TTS [$model] HTTP ${resp.code}: ${body.take(220)}")
+                            503 -> {
+                                ApiKeyRotator.markOverloaded(key, model = model, cooldownMs = 15_000L, nowMs = nowMsFn())
+                                DiagnosticsLogger.warn("GeminiTTS", "[$model] High demand (503), rotating")
+                            }
+                            401 -> {
+                                ApiKeyRotator.markInvalid(key, nowMs = nowMsFn())
+                                DiagnosticsLogger.warn("GeminiTTS", "[$model] Key invalid (401), rotating")
+                            }
+                            403 -> {
+                                ApiKeyRotator.markForbidden(key, model = model, nowMs = nowMsFn())
+                                DiagnosticsLogger.warn("GeminiTTS", "[$model] Key forbidden (403), rotating")
+                            }
+                            404 -> {
+                                DiagnosticsLogger.warn("GeminiTTS", "[$model] Model not found (404), trying fallback")
+                            }
                         }
-                        val rootEl = JsonParser.parseString(body)
-                        val root = rootEl.takeIf { it.isJsonObject }?.asJsonObject
-                            ?: throw IllegalStateException("Gemini TTS returned non-object JSON")
-                        val candidates = root.get("candidates")?.takeIf { it.isJsonArray }?.asJsonArray
-                            ?: throw IllegalStateException("Gemini TTS candidates missing")
-                        val firstCand = candidates.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
-                            ?: throw IllegalStateException("Gemini TTS candidates empty")
-                        val parts = firstCand.get("content")?.takeIf { it.isJsonObject }?.asJsonObject
-                            ?.get("parts")?.takeIf { it.isJsonArray }?.asJsonArray
-                            ?: throw IllegalStateException("Gemini TTS content parts missing")
-                        val inline = parts.firstOrNull {
-                            it.isJsonObject && it.asJsonObject.get("inlineData")?.isJsonObject == true
-                        }?.asJsonObject?.get("inlineData")?.asJsonObject
-                            ?: throw IllegalStateException("Gemini TTS returned no inlineData audio")
-                        val b64 = inline.get("data")?.takeIf { it.isJsonPrimitive }?.asString
-                            ?: throw IllegalStateException("Gemini TTS inlineData missing data")
-                        val pcmBytes = Base64.decode(b64, Base64.DEFAULT)
-                        outputWav.parentFile?.mkdirs()
-                        // Gemini TTS returns 24kHz 16-bit mono PCM (L16)
-                        AudioPcmDsp.writePcmBytesAsWav(pcmBytes, outputWav, sampleRate = 24_000, channels = 1)
-                        return@withContext outputWav
+                        throw HttpStatusException(code, body, "Gemini TTS [$model] HTTP $code: ${body.take(220)}")
                     }
+
+                    val b64 = extractAudioBase64FromResponse(body)
+                    val pcmBytes = HttpClientProvider.decodeBase64(b64)
+                    check(pcmBytes.isNotEmpty()) { "Gemini TTS decoded empty audio buffer" }
+                    // Gemini TTS returns 24kHz 16-bit mono PCM (L16)
+                    HttpClientProvider.writeToFileAtomically(outputWav) { tmp ->
+                        AudioPcmDsp.writePcmBytesAsWav(pcmBytes, tmp, sampleRate = 24_000, channels = 1)
+                    }
+                    return outputWav
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
                     lastErr = t
+                    val kind = NetworkRetryPolicy.classifyFailure(t)
                     val m = t.message.orEmpty()
-                    if (m.contains("404") || (m.contains("429") && ApiKeyRotator.isQuotaZeroError(m) && quotaZeroHits >= minOf(keys.size, 3))) {
+                    if (kind == HttpFailureKind.NOT_FOUND_404 ||
+                        kind == HttpFailureKind.BAD_REQUEST_400 ||
+                        (kind == HttpFailureKind.RATE_LIMIT_429 && ApiKeyRotator.isQuotaZeroError(m) && quotaZeroHits >= minOf(keys.size, 3))
+                    ) {
                         break
                     }
+                    val isIo = kind == HttpFailureKind.TRANSIENT_IO || NetworkRetryPolicy.isConnectionResetOrIo(t)
+                    if (isIo) {
+                        HttpClientProvider.evictAllPools()
+                        preferHttp11 = true
+                    }
                     if (attempt + 1 < maxAttempts) {
-                        delay(250L)
+                        val backoff = NetworkRetryPolicy.computeBackoffDelayMs(
+                            attemptIndex = attempt.coerceAtMost(3),
+                            baseDelayMs = if (isIo) 600L else 350L,
+                            maxDelayMs = 5_000L
+                        )
+                        delayFn(backoff)
                     }
                 }
             }
         }
         throw IllegalStateException("Gemini TTS failed across ${keys.size} key(s): ${lastErr?.message}", lastErr)
+    }
+
+    internal fun extractAudioBase64FromResponse(body: String): String {
+        val cleaned = LlmTranslationEngine.extractJsonBlock(body)
+        val root = (LlmTranslationEngine.parseJsonLenient(body)
+            ?: LlmTranslationEngine.parseJsonLenient(cleaned))
+            ?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: throw IllegalStateException("Gemini TTS returned invalid or non-object JSON")
+        val candidates = root.get("candidates")?.takeIf { it.isJsonArray }?.asJsonArray
+            ?: throw IllegalStateException("Gemini TTS candidates missing")
+        val firstCand = candidates.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
+            ?: throw IllegalStateException("Gemini TTS candidates empty")
+        val parts = firstCand.get("content")?.takeIf { it.isJsonObject }?.asJsonObject
+            ?.get("parts")?.takeIf { it.isJsonArray }?.asJsonArray
+            ?: throw IllegalStateException("Gemini TTS content parts missing")
+        val inline = parts.firstOrNull { el ->
+            el.isJsonObject && (el.asJsonObject.get("inlineData")?.isJsonObject == true ||
+                el.asJsonObject.get("inline_data")?.isJsonObject == true)
+        }?.asJsonObject?.let { obj ->
+            obj.get("inlineData")?.takeIf { it.isJsonObject }?.asJsonObject
+                ?: obj.get("inline_data")?.takeIf { it.isJsonObject }?.asJsonObject
+        } ?: throw IllegalStateException("Gemini TTS returned no inlineData audio")
+        return inline.get("data")?.takeIf { it.isJsonPrimitive }?.asString?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: throw IllegalStateException("Gemini TTS inlineData missing data")
     }
 }
