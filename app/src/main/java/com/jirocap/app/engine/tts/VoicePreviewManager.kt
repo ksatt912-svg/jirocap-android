@@ -32,7 +32,7 @@ data class VoicePreviewUiState(
 
 /**
  * Live TTS & Voice Clone preview player for VoicesScreen and StudioScreen Step 4.
- * Supports Edge TTS (all 12 voices, with Gemini/Nara fallback on 403 or socket reset),
+ * Supports Edge TTS (all 12 voices, voice-locked with no engine fallback),
  * Nara Offline (4 voices, releasing ONNX sessions cleanly), Gemini TTS (4 voices),
  * and VoxCPM2 (Reference clip playback + live Server Clone sample).
  */
@@ -127,55 +127,16 @@ class VoicePreviewManager(
                 val hash = "${profile.voiceCode}|$ratePercent|$pitchHz".hashCode().toUInt().toString(16)
                 val mp3 = File(previewDir, "edge_$hash.mp3")
                 if (mp3.exists() && mp3.length() > 1200L) return mp3
-                try {
-                    EdgeTtsClient.synthesizeToMp3(
-                        text = sampleText,
-                        voiceName = profile.voiceCode,
-                        ratePercent = ratePercent,
-                        pitchHz = pitchHz,
-                        enableWordBoundary = false,
-                        outputFile = mp3
-                    )
-                    mp3
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (err: Throwable) {
-                    if (!settings.allowTtsEngineFallback || !TtsOrchestrator.shouldFallbackFromEdge(err)) throw err
-                    if (settings.geminiKeyList().isNotEmpty()) {
-                        try {
-                            val wav = File(previewDir, "edge_fallback_${profile.voiceCode.hashCode().toUInt().toString(16)}.wav")
-                            return GeminiTtsClient.synthesizeToWav(
-                                text = sampleText,
-                                voiceName = TtsOrchestrator.fallbackGeminiVoiceFor(profile.voiceCode, profile.gender),
-                                settings = settings,
-                                outputWav = wav
-                            )
-                        } catch (ce: CancellationException) {
-                            throw ce
-                        } catch (gemErr: Throwable) {
-                            DiagnosticsLogger.warn("VoicePreview", "Gemini fallback preview failed: ${gemErr.message}")
-                        }
-                    }
-
-                    val naraClient = NaraTtsClient(appContext)
-                    try {
-                        val installed = naraClient.installedVoiceKeys()
-                        if (installed.isNotEmpty()) {
-                            val naraKey = TtsOrchestrator.pickNaraFallbackVoice(installed, profile.voiceCode, profile.gender)
-                            val speed = (1.0f + (ratePercent / 100f)).coerceIn(0.75f, 1.35f)
-                            val wav = File(previewDir, "edge_nara_fallback_${naraKey}_$ratePercent.wav")
-                            return naraClient.synthesizeToWav(
-                                text = sampleText,
-                                voiceKey = naraKey,
-                                speed = speed,
-                                outWavFile = wav
-                            )
-                        }
-                    } finally {
-                        runCatching { naraClient.release() }
-                    }
-                    throw err
-                }
+                // Voice lock: preview is the real selected Edge voice only; no fallback.
+                EdgeTtsClient.synthesizeToMp3(
+                    text = sampleText,
+                    voiceName = profile.voiceCode,
+                    ratePercent = ratePercent,
+                    pitchHz = pitchHz,
+                    enableWordBoundary = false,
+                    outputFile = mp3
+                )
+                mp3
             }
 
             TtsEngineType.NARA_OFFLINE -> {

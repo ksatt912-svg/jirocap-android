@@ -440,7 +440,7 @@ object TranscriptionEngine {
             val body = MultipartBody.Builder()
                 .setType(MultipartBody.FORM)
                 .addFormDataPart("file", audioFile.name, audioFile.asRequestBody(mediaType))
-                .addFormDataPart("model", "whisper-large-v3-turbo")
+                .addFormDataPart("model", "whisper-large-v3")
                 .addFormDataPart("response_format", "verbose_json")
                 .build()
             val req = Request.Builder()

@@ -5,7 +5,6 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.jirocap.app.data.settings.AppSettings
 import com.jirocap.app.engine.ai.ApiKeyRotator
-import com.jirocap.app.engine.ai.GeminiModelCatalog
 import com.jirocap.app.engine.ai.HttpClientProvider
 import com.jirocap.app.engine.ai.HttpFailureKind
 import com.jirocap.app.engine.ai.HttpStatusException
@@ -68,10 +67,9 @@ object GeminiTtsClient {
     ): File {
         val keys = settings.geminiKeyList()
         require(keys.isNotEmpty()) { "Gemini TTS အတွက် Gemini API Key လိုပါသည်။" }
-        val models = (listOf(settings.geminiTtsModel) + GeminiModelCatalog.defaultTtsFallbackChain)
-            .map { it.trim() }
-            .filter { it.isNotBlank() }
-            .distinct()
+        // Voice/model lock: selected model only, no model fallback chain.
+        val models = listOf(settings.geminiTtsModel.trim()).filter { it.isNotBlank() }
+        require(models.isNotEmpty()) { "Gemini TTS model မရွေးထားပါ။" }
 
         val payload = JsonObject().apply {
             add("contents", JsonArray().apply {
@@ -155,7 +153,7 @@ object GeminiTtsClient {
                                 DiagnosticsLogger.warn("GeminiTTS", "[$model] Key forbidden (403), rotating")
                             }
                             404 -> {
-                                DiagnosticsLogger.warn("GeminiTTS", "[$model] Model not found (404), trying fallback")
+                                DiagnosticsLogger.warn("GeminiTTS", "[$model] Model not found (404); no model fallback (voice lock)")
                             }
                         }
                         throw HttpStatusException(code, body, "Gemini TTS [$model] HTTP $code: ${body.take(220)}")

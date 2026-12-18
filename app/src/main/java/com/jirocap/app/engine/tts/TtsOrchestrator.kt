@@ -21,7 +21,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -30,18 +30,6 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
-
-internal enum class EdgeFallbackEngine {
-    GEMINI_TTS,
-    NARA_OFFLINE,
-    NONE
-}
-
-internal data class EdgeFallbackPlan(
-    val engine: EdgeFallbackEngine,
-    val voiceId: String
-)
 
 /**
  * Adaptive concurrency gate for EdgeTTS WebSocket synthesis.
@@ -140,9 +128,10 @@ internal class AdaptiveConcurrencyGate(
 
 /**
  * Orchestrates JiroCap's 4 TTS engines (EdgeTTS, Nara Offline, Gemini TTS, VoxCPM2 — zero ElevenLabs).
- * Features adaptive EdgeTTS concurrency (3 -> 2 -> 1), reset/403 cascade fallback
- * (Edge -> Gemini TTS -> Nara Offline), parameter-keyed WAV caching that preserves completed
- * fallback segments on resume, atomic WAV writes, and explicit Nara ONNX session cleanup.
+ * Features adaptive EdgeTTS concurrency (3 -> 2 -> 1), voice lock (selected engine +
+ * voice only, no engine/voice/model fallback ever), same-engine retry, supervisor-isolated
+ * parallel workers with a failed-only retry pass, parameter-keyed WAV caching, atomic WAV
+ * writes, and explicit Nara ONNX session cleanup.
  */
 object TtsOrchestrator {
 
@@ -162,31 +151,8 @@ object TtsOrchestrator {
         return SynthesisFlowMode.FLOW
     }
 
-    fun isEdgeBlocked403(error: Throwable): Boolean {
-        val msg = error.message.orEmpty()
-        return msg.contains("403") || msg.contains("Forbidden", ignoreCase = true)
-    }
-
-    fun shouldFallbackFromEdge(error: Throwable): Boolean {
-        if (isEdgeBlocked403(error)) return true
-        if (NetworkRetryPolicy.isConnectionResetOrIo(error)) return true
-        val kind = NetworkRetryPolicy.classifyFailure(error)
-        if (kind in setOf(
-                HttpFailureKind.FORBIDDEN_403,
-                HttpFailureKind.TRANSIENT_IO,
-                HttpFailureKind.RATE_LIMIT_429,
-                HttpFailureKind.OVERLOAD_503,
-                HttpFailureKind.SERVER_ERROR_5XX
-            )
-        ) {
-            return true
-        }
-        val msg = error.message.orEmpty()
-        return msg.contains("EdgeTTS", ignoreCase = true) ||
-            msg.contains("WebSocket", ignoreCase = true)
-    }
-
-    fun fallbackGeminiVoiceFor(voiceId: String, genderHint: String = ""): String {
+    /** Initial Gemini voice when the project voice belongs to another engine (not a mid-job switch). */
+    fun geminiVoiceFor(voiceId: String, genderHint: String = ""): String {
         return if (isMaleVoiceHint(voiceId, genderHint)) "Puck" else "Kore"
     }
 
@@ -208,44 +174,6 @@ object TtsOrchestrator {
             lower.contains("male")
     }
 
-    internal fun pickNaraFallbackVoice(
-        installedKeys: Set<String>,
-        voiceId: String,
-        genderHint: String = ""
-    ): String {
-        val isMale = isMaleVoiceHint(voiceId, genderHint)
-        val preferred = if (isMale) {
-            listOf("ko-banyar", "htet-myat", "shoon", "thazin")
-        } else {
-            listOf("shoon", "thazin", "ko-banyar", "htet-myat")
-        }
-        return preferred.firstOrNull { it in installedKeys }
-            ?: installedKeys.firstOrNull()
-            ?: if (isMale) "ko-banyar" else "shoon"
-    }
-
-    internal fun resolveEdgeFallbackPlan(
-        hasGeminiKeys: Boolean,
-        installedNaraKeys: Set<String>,
-        voiceId: String,
-        genderHint: String = "",
-        allowNaraDownload: Boolean = true
-    ): EdgeFallbackPlan {
-        if (hasGeminiKeys) {
-            return EdgeFallbackPlan(
-                engine = EdgeFallbackEngine.GEMINI_TTS,
-                voiceId = fallbackGeminiVoiceFor(voiceId, genderHint)
-            )
-        }
-        if (installedNaraKeys.isNotEmpty() || allowNaraDownload) {
-            return EdgeFallbackPlan(
-                engine = EdgeFallbackEngine.NARA_OFFLINE,
-                voiceId = pickNaraFallbackVoice(installedNaraKeys, voiceId, genderHint)
-            )
-        }
-        return EdgeFallbackPlan(EdgeFallbackEngine.NONE, "")
-    }
-
     fun buildSegmentCacheKey(
         engine: TtsEngineType,
         voice: String,
@@ -254,7 +182,7 @@ object TtsOrchestrator {
         flowMode: SynthesisFlowMode,
         text: String
     ): String {
-        val raw = "${engine.id}|$voice|$ratePercent|$pitchHz|${flowMode.id}|${text.trim()}"
+        val raw = "v3|${engine.id}|$voice|$ratePercent|$pitchHz|${flowMode.id}|${text.trim()}" // v3: invalidate pre-voice-lock mixed cache
         return (raw.hashCode().toLong() and 0xFFFFFFFFL).toString(16)
     }
 
@@ -298,7 +226,7 @@ object TtsOrchestrator {
     ): String = when (engine) {
         TtsEngineType.EDGE_TTS -> rawVoice.ifBlank { "my-MM-NilarNeural" }
         TtsEngineType.GEMINI_TTS -> if (rawVoice.contains("Neural", ignoreCase = true) || rawVoice.isBlank()) {
-            fallbackGeminiVoiceFor(rawVoice, genderHint)
+            geminiVoiceFor(rawVoice, genderHint)
         } else {
             rawVoice
         }
@@ -313,8 +241,7 @@ object TtsOrchestrator {
 
     /**
      * Reuses an existing TTS_READY WAV when valid (>1 KB, valid WAV header) and matching
-     * either the primary engine's cache key or an allowed fallback engine's cache key for the
-     * segment's current text/voice/rate/pitch/flow signature.
+     * the selected engine's cache key only (voice lock: other engines' audio never reused).
      */
     internal fun findReusableReadySegment(
         seg: SegmentEntity,
@@ -323,8 +250,7 @@ object TtsOrchestrator {
         primaryVoice: String,
         ratePercent: Int,
         pitchHz: Int,
-        flowMode: SynthesisFlowMode,
-        fallbackEngines: List<TtsEngineType> = emptyList()
+        flowMode: SynthesisFlowMode
     ): SegmentEntity? {
         val candidateFiles = LinkedHashMap<String, File>()
         fun addCandidate(engine: TtsEngineType, voice: String, mode: SynthesisFlowMode) {
@@ -333,24 +259,6 @@ object TtsOrchestrator {
         }
 
         addCandidate(primaryEngine, primaryVoice, flowMode)
-        for (fb in fallbackEngines) {
-            when (fb) {
-                TtsEngineType.GEMINI_TTS -> {
-                    val v = resolveVoiceForEngine(fb, primaryVoice, seg.speakerGender)
-                    addCandidate(fb, v, flowMode)
-                    if (flowMode == SynthesisFlowMode.FLOW) addCandidate(fb, v, SynthesisFlowMode.CLASSIC)
-                }
-                TtsEngineType.NARA_OFFLINE -> {
-                    val v = resolveVoiceForEngine(fb, primaryVoice, seg.speakerGender)
-                    addCandidate(fb, v, flowMode)
-                    NaraTtsClient.VOICE_CATALOG.keys.forEach { key ->
-                        addCandidate(fb, key, flowMode)
-                        if (flowMode == SynthesisFlowMode.FLOW) addCandidate(fb, key, SynthesisFlowMode.CLASSIC)
-                    }
-                }
-                else -> addCandidate(fb, primaryVoice, flowMode)
-            }
-        }
 
         if (seg.status == SegmentStatus.TTS_READY.name && !seg.ttsAudioPath.isNullOrBlank()) {
             val existing = File(seg.ttsAudioPath)
@@ -427,29 +335,10 @@ object TtsOrchestrator {
         if (TtsEngineType.fromId(renderConfig.ttsEngineId) == TtsEngineType.VOXCPM2) {
             val reason = VoxCpmClient.preflightUnavailableReason(settings.voxCpmEndpointUrl)
             if (reason != null) {
-                if (!settings.allowTtsEngineFallback) {
-                    throw IllegalStateException("VoxCPM2 unavailable (strict standalone mode): $reason")
-                }
-                DiagnosticsLogger.warn(
-                    "TTS",
-                    "VoxCPM2 unavailable -> auto-switching this run to Edge TTS (my-MM-NilarNeural). Reason: $reason"
-                )
-                val edgeSegments = segments.map { s ->
-                    if (s.assignedVoiceId.startsWith("my-MM")) s else s.copy(assignedVoiceId = "")
-                }
-                return synthesizeProjectSegments(
-                    context = context,
-                    projectDir = projectDir,
-                    segments = edgeSegments,
-                    renderConfig = renderConfig.copy(
-                        ttsEngineId = TtsEngineType.EDGE_TTS.id,
-                        ttsVoiceId = if (renderConfig.ttsVoiceId.startsWith("my-MM")) renderConfig.ttsVoiceId else "my-MM-NilarNeural"
-                    ),
-                    settings = settings,
-                    voiceProfiles = voiceProfiles,
-                    workflowMode = workflowMode,
-                    onSegmentReady = onSegmentReady,
-                    onProgress = onProgress
+                // Voice lock: never auto-switch VoxCPM2 -> Edge.
+                throw IllegalStateException(
+                    "VoxCPM2 unavailable: $reason — engine မပြောင်းပါ (အသံမရောရန်)။ " +
+                        "Server ပြင်ပြီး ပြန်နှိပ်ပါ၊ ပြီးပြီးသား segment တွေ သိမ်းထားပါတယ်။"
                 )
             }
         }
@@ -492,64 +381,9 @@ object TtsOrchestrator {
             } catch (ce: CancellationException) {
                 throw ce
             } catch (err: Throwable) {
-                if (engine == TtsEngineType.EDGE_TTS && settings.allowTtsEngineFallback && shouldFallbackFromEdge(err)) {
-                    val hasGemini = settings.geminiKeyList().isNotEmpty()
-                    if (hasGemini) {
-                        DiagnosticsLogger.warn(
-                            "TTS",
-                            "Edge TTS Flow unavailable (${err.message}) -> falling back to Gemini TTS Flow"
-                        )
-                        try {
-                            return synthesizeUniversalFlowGroups(
-                                context = context,
-                                ttsDir = ttsDir,
-                                engine = TtsEngineType.GEMINI_TTS,
-                                allSegments = segments,
-                                activeSegments = activeSegments,
-                                config = renderConfig.copy(ttsEngineId = TtsEngineType.GEMINI_TTS.id),
-                                settings = settings,
-                                voiceProfiles = voiceProfiles,
-                                onSegmentReady = onSegmentReady,
-                                onProgress = onProgress
-                            )
-                        } catch (ce: CancellationException) {
-                            throw ce
-                        } catch (geminiErr: Throwable) {
-                            DiagnosticsLogger.warn(
-                                "TTS",
-                                "Gemini TTS Flow fallback failed (${geminiErr.message}) -> trying Nara Offline Flow"
-                            )
-                        }
-                    } else {
-                        DiagnosticsLogger.warn(
-                            "TTS",
-                            "Edge TTS Flow unavailable (${err.message}) -> falling back to Nara Offline Flow"
-                        )
-                    }
-
-                    return try {
-                        synthesizeUniversalFlowGroups(
-                            context = context,
-                            ttsDir = ttsDir,
-                            engine = TtsEngineType.NARA_OFFLINE,
-                            allSegments = segments,
-                            activeSegments = activeSegments,
-                            config = renderConfig.copy(ttsEngineId = TtsEngineType.NARA_OFFLINE.id),
-                            settings = settings,
-                            voiceProfiles = voiceProfiles,
-                            onSegmentReady = onSegmentReady,
-                            onProgress = onProgress
-                        )
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (naraErr: Throwable) {
-                        DiagnosticsLogger.warn("TTS", "Flow cascade fallback to Classic: ${naraErr.message}")
-                        synthesizeClassic(context, ttsDir, segments, renderConfig, settings, voiceProfiles, onSegmentReady, onProgress)
-                    }
-                } else {
-                    DiagnosticsLogger.warn("TTS", "Flow mode fallback to Classic: ${err.message}")
-                    synthesizeClassic(context, ttsDir, segments, renderConfig, settings, voiceProfiles, onSegmentReady, onProgress)
-                }
+                // Voice lock: Flow failure retries the SAME engine/voice in Classic mode only.
+                DiagnosticsLogger.warn("TTS", "Flow mode failed (${err.message}) -> same-engine Classic retry")
+                synthesizeClassic(context, ttsDir, segments, renderConfig, settings, voiceProfiles, onSegmentReady, onProgress)
             }
         }
 
@@ -575,20 +409,16 @@ object TtsOrchestrator {
         settings: AppSettings,
         onSegmentReady: suspend (SegmentEntity) -> Unit,
         onProgress: (String, Int) -> Unit
-    ): List<SegmentEntity> = coroutineScope {
+    ): List<SegmentEntity> = supervisorScope {
         val updatedById = ConcurrentHashMap<String, SegmentEntity>()
         allSegments.forEach { updatedById[it.id] = it }
         val groups = buildFlowParagraphGroups(activeSegments, config.ttsVoiceId, maxLines = 6, maxChars = 360)
         val totalLines = activeSegments.size
         val doneLines = AtomicInteger(0)
         val gate = AdaptiveConcurrencyGate(maxLimit = recommendedWorkerCount(TtsEngineType.EDGE_TTS, "", 0))
-        val fbEngines = if (settings.allowTtsEngineFallback) {
-            listOf(TtsEngineType.GEMINI_TTS, TtsEngineType.NARA_OFFLINE)
-        } else emptyList()
         onProgress("Edge Flow TTS (${gate.currentLimit()}x adaptive · ${groups.size} groups)...", 2)
 
-        val jobs = groups.mapIndexed { gIdx, group ->
-            async {
+        suspend fun runGroup(gIdx: Int, group: List<SegmentEntity>) {
                 gate.withPermit {
                     TaskPauseController.awaitIfPaused()
                     val voice = group.first().assignedVoiceId.ifBlank { config.ttsVoiceId.ifBlank { "my-MM-NilarNeural" } }
@@ -600,8 +430,7 @@ object TtsOrchestrator {
                             primaryVoice = voice,
                             ratePercent = config.ttsRatePercent,
                             pitchHz = config.ttsPitchHz,
-                            flowMode = SynthesisFlowMode.FLOW,
-                            fallbackEngines = fbEngines
+                            flowMode = SynthesisFlowMode.FLOW
                         )
                     }
                     if (reused.all { it != null }) {
@@ -697,9 +526,31 @@ object TtsOrchestrator {
                     val done = doneLines.addAndGet(group.size)
                     onProgress("Edge Flow TTS ($done/$totalLines)...", (done * 100) / totalLines.coerceAtLeast(1))
                 }
+        }
+        // Supervisor isolation: one group failing never cancels siblings; failed-only retry pass.
+        val firstPass = groups.mapIndexed { gIdx, group ->
+            async {
+                try { runGroup(gIdx, group); null }
+                catch (ce: CancellationException) { throw ce }
+                catch (t: Throwable) { gIdx to t }
+            }
+        }.awaitAll()
+        val failedGroups = firstPass.filterNotNull()
+        if (failedGroups.isNotEmpty()) {
+            DiagnosticsLogger.warn("TTS", "Edge Flow: ${failedGroups.size} group(s) failed; retrying failed only at 1x")
+            var stillFailed: Throwable? = null
+            for ((gIdx, _) in failedGroups) {
+                try { runGroup(gIdx, groups[gIdx]) }
+                catch (ce: CancellationException) { throw ce }
+                catch (t: Throwable) { if (stillFailed == null) stillFailed = t }
+            }
+            if (stillFailed != null) {
+                throw IllegalStateException(
+                    "Edge TTS မအောင်မြင်ပါ: ${stillFailed.message} — engine/voice မပြောင်းပါ။ " +
+                        "ပြီးပြီးသားတွေ သိမ်းထားပါတယ်၊ ပြန်နှိပ်ရင် ကျန်တာပဲ ဆက်လုပ်ပါမည်။", stillFailed
+                )
             }
         }
-        jobs.awaitAll()
         onProgress("Flow TTS Complete ($totalLines/$totalLines)", 100)
         allSegments.map { updatedById[it.id] ?: it }
     }
@@ -724,7 +575,7 @@ object TtsOrchestrator {
     ): List<SegmentEntity> {
         val naraClient = if (engine == TtsEngineType.NARA_OFFLINE) NaraTtsClient(context) else null
         try {
-            return coroutineScope {
+            return supervisorScope {
                 val groups = buildFlowParagraphGroups(activeSegments, config.ttsVoiceId, maxLines = 4, maxChars = 250)
                 val totalLines = activeSegments.size
                 val doneLines = AtomicInteger(0)
@@ -741,8 +592,7 @@ object TtsOrchestrator {
 
                 onProgress("Flow TTS (${engine.label} · ${groups.size} paragraphs)...", 2)
 
-                val jobs = groups.mapIndexed { gIdx, group ->
-                    async {
+                suspend fun runGroup(gIdx: Int, group: List<SegmentEntity>) {
                         sem.withPermit {
                             TaskPauseController.awaitIfPaused()
                             val rawVoice = group.first().assignedVoiceId.ifBlank { config.ttsVoiceId }
@@ -756,10 +606,7 @@ object TtsOrchestrator {
                                     primaryVoice = resolvedVoice,
                                     ratePercent = config.ttsRatePercent,
                                     pitchHz = config.ttsPitchHz,
-                                    flowMode = SynthesisFlowMode.FLOW,
-                                    fallbackEngines = if (settings.allowTtsEngineFallback) {
-                                        listOf(TtsEngineType.EDGE_TTS, TtsEngineType.GEMINI_TTS, TtsEngineType.NARA_OFFLINE)
-                                    } else emptyList()
+                                    flowMode = SynthesisFlowMode.FLOW
                                 )
                             }
                             if (reused.all { it != null }) {
@@ -794,15 +641,11 @@ object TtsOrchestrator {
                                     TtsEngineType.NARA_OFFLINE -> {
                                         val client = naraClient ?: NaraTtsClient(context)
                                         val speed = (1.0f + (config.ttsRatePercent / 100f)).coerceIn(0.75f, 1.35f)
-                                        val installed = client.installedVoiceKeys()
-                                        val resolvedKey = if (client.isVoiceInstalled(resolvedVoice)) {
-                                            resolvedVoice
-                                        } else if (installed.isNotEmpty()) {
-                                            pickNaraFallbackVoice(installed, resolvedVoice, group.first().speakerGender)
-                                        } else {
+                                        // Voice lock: exact selected Nara voice; download it if missing.
+                                        if (!client.isVoiceInstalled(resolvedVoice)) {
                                             client.ensureModelDownloaded(resolvedVoice)
-                                            resolvedVoice
                                         }
+                                        val resolvedKey = resolvedVoice
                                         client.synthesizeToWav(
                                             text = joinedText,
                                             voiceKey = resolvedKey,
@@ -868,10 +711,30 @@ object TtsOrchestrator {
                             val done = doneLines.addAndGet(group.size)
                             onProgress("Flow TTS (${engine.label} · $done/$totalLines)...", (done * 100) / totalLines.coerceAtLeast(1))
                         }
+                }
+                val firstPass = groups.mapIndexed { gIdx, group ->
+                    async {
+                        try { runGroup(gIdx, group); null }
+                        catch (ce: CancellationException) { throw ce }
+                        catch (t: Throwable) { gIdx to t }
+                    }
+                }.awaitAll()
+                val failedGroups = firstPass.filterNotNull()
+                if (failedGroups.isNotEmpty()) {
+                    DiagnosticsLogger.warn("TTS", "Flow ${engine.label}: ${failedGroups.size} group(s) failed; retrying failed only at 1x")
+                    var stillFailed: Throwable? = null
+                    for ((gIdx, _) in failedGroups) {
+                        try { runGroup(gIdx, groups[gIdx]) }
+                        catch (ce: CancellationException) { throw ce }
+                        catch (t: Throwable) { if (stillFailed == null) stillFailed = t }
+                    }
+                    if (stillFailed != null) {
+                        throw IllegalStateException(
+                            "${engine.label} TTS မအောင်မြင်ပါ: ${stillFailed.message} — engine/voice မပြောင်းပါ။ " +
+                                "ပြီးပြီးသားတွေ သိမ်းထားပါတယ်၊ ပြန်နှိပ်ရင် ကျန်တာပဲ ဆက်လုပ်ပါမည်။", stillFailed
+                        )
                     }
                 }
-
-                jobs.awaitAll()
                 onProgress("Flow TTS Complete ($totalLines/$totalLines)", 100)
                 allSegments.map { updatedById[it.id] ?: it }
             }
@@ -918,8 +781,7 @@ object TtsOrchestrator {
         onSegmentReady: suspend (SegmentEntity) -> Unit,
         onProgress: (String, Int) -> Unit
     ): List<SegmentEntity> {
-        val initialEngine = TtsEngineType.fromId(config.ttsEngineId)
-        var activeEngine = initialEngine
+        val activeEngine = TtsEngineType.fromId(config.ttsEngineId)
         val activeIndices = allSegments.indices.filter { !allSegments[it].isSkipped && allSegments[it].burmeseText.isNotBlank() }
         if (activeIndices.isEmpty()) return allSegments
 
@@ -1022,7 +884,6 @@ object TtsOrchestrator {
         }
 
         val naraClient = if (activeEngine == TtsEngineType.NARA_OFFLINE) NaraTtsClient(context) else null
-        var fallbackNaraClient: NaraTtsClient? = null
         try {
             val updated = allSegments.toMutableList()
             for ((step, idx) in activeIndices.withIndex()) {
@@ -1038,10 +899,7 @@ object TtsOrchestrator {
                     primaryVoice = voice,
                     ratePercent = config.ttsRatePercent,
                     pitchHz = config.ttsPitchHz,
-                    flowMode = SynthesisFlowMode.CLASSIC,
-                    fallbackEngines = if (settings.allowTtsEngineFallback && activeEngine == TtsEngineType.EDGE_TTS) {
-                        listOf(TtsEngineType.GEMINI_TTS, TtsEngineType.NARA_OFFLINE)
-                    } else emptyList()
+                    flowMode = SynthesisFlowMode.CLASSIC
                 )
                 if (reused != null) {
                     updated[idx] = reused
@@ -1103,17 +961,13 @@ object TtsOrchestrator {
                             )
                         }
                         TtsEngineType.NARA_OFFLINE -> {
-                            val client = naraClient ?: fallbackNaraClient ?: NaraTtsClient(context).also { fallbackNaraClient = it }
+                            val client = naraClient ?: NaraTtsClient(context)
                             val speed = (1.0f + (config.ttsRatePercent / 100f)).coerceIn(0.75f, 1.35f)
-                            val installed = client.installedVoiceKeys()
-                            val resolvedKey = if (client.isVoiceInstalled(voice)) {
-                                voice
-                            } else if (installed.isNotEmpty()) {
-                                pickNaraFallbackVoice(installed, voice, seg.speakerGender)
-                            } else {
+                            // Voice lock: exact selected Nara voice; download it if missing.
+                            if (!client.isVoiceInstalled(voice)) {
                                 client.ensureModelDownloaded(voice)
-                                voice
                             }
+                            val resolvedKey = voice
                             client.synthesizeToWav(
                                 text = seg.burmeseText,
                                 voiceKey = resolvedKey,
@@ -1144,68 +998,12 @@ object TtsOrchestrator {
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (err: Throwable) {
-                    if (settings.allowTtsEngineFallback && activeEngine == TtsEngineType.EDGE_TTS && shouldFallbackFromEdge(err)) {
-                        val clientForCheck = fallbackNaraClient ?: NaraTtsClient(context).also { fallbackNaraClient = it }
-                        val installedNara = clientForCheck.installedVoiceKeys()
-                        val plan = resolveEdgeFallbackPlan(
-                            hasGeminiKeys = settings.geminiKeyList().isNotEmpty(),
-                            installedNaraKeys = installedNara,
-                            voiceId = rawVoice,
-                            genderHint = seg.speakerGender
-                        )
-                        when (plan.engine) {
-                            EdgeFallbackEngine.GEMINI_TTS -> {
-                                DiagnosticsLogger.warn("TTS", "Edge TTS failed (${err.message}) -> switching to Gemini TTS fallback")
-                                activeEngine = TtsEngineType.GEMINI_TTS
-                                wavFile = cacheFileFor(ttsDir, TtsEngineType.GEMINI_TTS, seg, plan.voiceId, config.ttsRatePercent, config.ttsPitchHz, SynthesisFlowMode.CLASSIC)
-                                try {
-                                    GeminiTtsClient.synthesizeToWav(
-                                        text = seg.burmeseText,
-                                        voiceName = plan.voiceId,
-                                        settings = settings,
-                                        outputWav = wavFile
-                                    )
-                                } catch (ce: CancellationException) {
-                                    throw ce
-                                } catch (gemErr: Throwable) {
-                                    DiagnosticsLogger.warn("TTS", "Gemini fallback failed (${gemErr.message}) -> cascading to Nara Offline")
-                                    activeEngine = TtsEngineType.NARA_OFFLINE
-                                    val naraVoice = pickNaraFallbackVoice(installedNara, rawVoice, seg.speakerGender)
-                                    wavFile = cacheFileFor(ttsDir, TtsEngineType.NARA_OFFLINE, seg, naraVoice, config.ttsRatePercent, config.ttsPitchHz, SynthesisFlowMode.CLASSIC)
-                                    if (!clientForCheck.isVoiceInstalled(naraVoice)) {
-                                        clientForCheck.ensureModelDownloaded(naraVoice)
-                                    }
-                                    val speed = (1.0f + (config.ttsRatePercent / 100f)).coerceIn(0.75f, 1.35f)
-                                    clientForCheck.synthesizeToWav(seg.burmeseText, naraVoice, speed = speed, outWavFile = wavFile)
-                                }
-                            }
-                            EdgeFallbackEngine.NARA_OFFLINE -> {
-                                DiagnosticsLogger.warn("TTS", "Edge TTS failed (${err.message}) -> switching to Nara Offline (${plan.voiceId})")
-                                activeEngine = TtsEngineType.NARA_OFFLINE
-                                wavFile = cacheFileFor(ttsDir, TtsEngineType.NARA_OFFLINE, seg, plan.voiceId, config.ttsRatePercent, config.ttsPitchHz, SynthesisFlowMode.CLASSIC)
-                                if (!clientForCheck.isVoiceInstalled(plan.voiceId)) {
-                                    clientForCheck.ensureModelDownloaded(plan.voiceId)
-                                }
-                                val speed = (1.0f + (config.ttsRatePercent / 100f)).coerceIn(0.75f, 1.35f)
-                                clientForCheck.synthesizeToWav(seg.burmeseText, plan.voiceId, speed = speed, outWavFile = wavFile)
-                            }
-                            EdgeFallbackEngine.NONE -> throw err
-                        }
-                    } else if (settings.allowTtsEngineFallback && initialEngine == TtsEngineType.EDGE_TTS && activeEngine == TtsEngineType.GEMINI_TTS) {
-                        val clientForCheck = fallbackNaraClient ?: NaraTtsClient(context).also { fallbackNaraClient = it }
-                        val installedNara = clientForCheck.installedVoiceKeys()
-                        val naraVoice = pickNaraFallbackVoice(installedNara, rawVoice, seg.speakerGender)
-                        DiagnosticsLogger.warn("TTS", "Gemini fallback failed (${err.message}) -> cascading to Nara Offline ($naraVoice)")
-                        activeEngine = TtsEngineType.NARA_OFFLINE
-                        wavFile = cacheFileFor(ttsDir, TtsEngineType.NARA_OFFLINE, seg, naraVoice, config.ttsRatePercent, config.ttsPitchHz, SynthesisFlowMode.CLASSIC)
-                        if (!clientForCheck.isVoiceInstalled(naraVoice)) {
-                            clientForCheck.ensureModelDownloaded(naraVoice)
-                        }
-                        val speed = (1.0f + (config.ttsRatePercent / 100f)).coerceIn(0.75f, 1.35f)
-                        clientForCheck.synthesizeToWav(seg.burmeseText, naraVoice, speed = speed, outWavFile = wavFile)
-                    } else {
-                        throw err
-                    }
+                    // Voice lock: stop here; finished segments are saved, resume retries this one.
+                    throw IllegalStateException(
+                        "${activeEngine.label} TTS မအောင်မြင်ပါ (line #${seg.orderIndex + 1}): ${err.message} — " +
+                            "engine/voice မပြောင်းပါ။ ပြီးပြီးသားတွေ သိမ်းထားပါတယ်၊ ပြန်နှိပ်ရင် ဒီနေရာက ဆက်လုပ်ပါမည်။",
+                        err
+                    )
                 }
 
                 val durMs = AudioPcmDsp.readWavDurationMs(wavFile)
@@ -1221,7 +1019,6 @@ object TtsOrchestrator {
             return updated
         } finally {
             runCatching { naraClient?.release() }
-            runCatching { fallbackNaraClient?.release() }
         }
     }
 
@@ -1240,21 +1037,19 @@ object TtsOrchestrator {
         onSegmentReady: suspend (SegmentEntity) -> Unit,
         onProgress: (String, Int) -> Unit,
         edgeGate: AdaptiveConcurrencyGate = AdaptiveConcurrencyGate(maxLimit = workers)
-    ): List<SegmentEntity> = coroutineScope {
+    ): List<SegmentEntity> = supervisorScope {
         val total = activeIndices.size
         val doneCount = AtomicInteger(0)
-        val switchedFallbackEngine = AtomicReference<TtsEngineType?>(null)
         val geminiSem = Semaphore(workers.coerceAtLeast(1))
         onProgress("TTS (${initialEngine.label} · ${workers}x parallel)...", 2)
 
-        val jobs = activeIndices.map { idx ->
-            async {
+        suspend fun runOne(idx: Int): Pair<Int, SegmentEntity> {
                 val runBlock: suspend () -> Pair<Int, SegmentEntity> = block@{
                     TaskPauseController.awaitIfPaused()
                     val seg = allSegments[idx]
                     val rawVoice = seg.assignedVoiceId.ifBlank { config.ttsVoiceId }
-                    var segEngine = switchedFallbackEngine.get() ?: initialEngine
-                    var resolvedVoice = resolveVoiceForEngine(segEngine, rawVoice, seg.speakerGender)
+                    val segEngine = initialEngine
+                    val resolvedVoice = resolveVoiceForEngine(segEngine, rawVoice, seg.speakerGender)
 
                     val reused = findReusableReadySegment(
                         seg = seg,
@@ -1263,10 +1058,7 @@ object TtsOrchestrator {
                         primaryVoice = resolvedVoice,
                         ratePercent = config.ttsRatePercent,
                         pitchHz = config.ttsPitchHz,
-                        flowMode = SynthesisFlowMode.CLASSIC,
-                        fallbackEngines = if (settings.allowTtsEngineFallback && initialEngine == TtsEngineType.EDGE_TTS) {
-                            listOf(TtsEngineType.EDGE_TTS, TtsEngineType.GEMINI_TTS, TtsEngineType.NARA_OFFLINE)
-                        } else emptyList()
+                        flowMode = SynthesisFlowMode.CLASSIC
                     )
                     if (reused != null) {
                         onSegmentReady(reused)
@@ -1275,7 +1067,7 @@ object TtsOrchestrator {
                         return@block idx to reused
                     }
 
-                    var wavFile = cacheFileFor(
+                    val wavFile = cacheFileFor(
                         ttsDir = ttsDir,
                         engine = segEngine,
                         seg = seg,
@@ -1303,72 +1095,11 @@ object TtsOrchestrator {
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (err: Throwable) {
-                        if (settings.allowTtsEngineFallback && segEngine == TtsEngineType.EDGE_TTS && shouldFallbackFromEdge(err)) {
-                            val newLimit = edgeGate.onTransientFailure()
-                            val installedNara = runCatching { installedNaraVoicesProvider() }.getOrDefault(emptySet())
-                            val plan = resolveEdgeFallbackPlan(
-                                hasGeminiKeys = settings.geminiKeyList().isNotEmpty(),
-                                installedNaraKeys = installedNara,
-                                voiceId = rawVoice,
-                                genderHint = seg.speakerGender
-                            )
-                            when (plan.engine) {
-                                EdgeFallbackEngine.GEMINI_TTS -> {
-                                    if (switchedFallbackEngine.compareAndSet(null, TtsEngineType.GEMINI_TTS)) {
-                                        DiagnosticsLogger.warn(
-                                            "TTS",
-                                            "Edge TTS failed (${err.message}; gate=${newLimit}x) -> switching parallel workers to Gemini TTS"
-                                        )
-                                    }
-                                    segEngine = TtsEngineType.GEMINI_TTS
-                                    resolvedVoice = plan.voiceId
-                                    wavFile = cacheFileFor(ttsDir, segEngine, seg, resolvedVoice, config.ttsRatePercent, config.ttsPitchHz, SynthesisFlowMode.CLASSIC)
-                                    try {
-                                        geminiSynthFn(seg, resolvedVoice, wavFile)
-                                    } catch (ce: CancellationException) {
-                                        throw ce
-                                    } catch (gemErr: Throwable) {
-                                        val naraVoice = pickNaraFallbackVoice(installedNara, rawVoice, seg.speakerGender)
-                                        switchedFallbackEngine.set(TtsEngineType.NARA_OFFLINE)
-                                        DiagnosticsLogger.warn(
-                                            "TTS",
-                                            "Gemini fallback failed (${gemErr.message}) -> switching to Nara Offline ($naraVoice)"
-                                        )
-                                        segEngine = TtsEngineType.NARA_OFFLINE
-                                        resolvedVoice = naraVoice
-                                        wavFile = cacheFileFor(ttsDir, segEngine, seg, resolvedVoice, config.ttsRatePercent, config.ttsPitchHz, SynthesisFlowMode.CLASSIC)
-                                        naraSynthFn(seg, resolvedVoice, wavFile)
-                                    }
-                                }
-                                EdgeFallbackEngine.NARA_OFFLINE -> {
-                                    if (switchedFallbackEngine.compareAndSet(null, TtsEngineType.NARA_OFFLINE)) {
-                                        DiagnosticsLogger.warn(
-                                            "TTS",
-                                            "Edge TTS failed (${err.message}; gate=${newLimit}x) -> switching parallel workers to Nara Offline (${plan.voiceId})"
-                                        )
-                                    }
-                                    segEngine = TtsEngineType.NARA_OFFLINE
-                                    resolvedVoice = plan.voiceId
-                                    wavFile = cacheFileFor(ttsDir, segEngine, seg, resolvedVoice, config.ttsRatePercent, config.ttsPitchHz, SynthesisFlowMode.CLASSIC)
-                                    naraSynthFn(seg, resolvedVoice, wavFile)
-                                }
-                                EdgeFallbackEngine.NONE -> throw err
-                            }
-                        } else if (settings.allowTtsEngineFallback && initialEngine == TtsEngineType.EDGE_TTS && segEngine == TtsEngineType.GEMINI_TTS) {
-                            val installedNara = runCatching { installedNaraVoicesProvider() }.getOrDefault(emptySet())
-                            val naraVoice = pickNaraFallbackVoice(installedNara, rawVoice, seg.speakerGender)
-                            switchedFallbackEngine.set(TtsEngineType.NARA_OFFLINE)
-                            DiagnosticsLogger.warn(
-                                "TTS",
-                                "Gemini fallback failed (${err.message}) -> cascading parallel worker to Nara Offline ($naraVoice)"
-                            )
-                            segEngine = TtsEngineType.NARA_OFFLINE
-                            resolvedVoice = naraVoice
-                            wavFile = cacheFileFor(ttsDir, segEngine, seg, resolvedVoice, config.ttsRatePercent, config.ttsPitchHz, SynthesisFlowMode.CLASSIC)
-                            naraSynthFn(seg, resolvedVoice, wavFile)
-                        } else {
-                            throw err
+                        // Voice lock: no engine switch; failed-only retry pass handles this segment.
+                        if (segEngine == TtsEngineType.EDGE_TTS) {
+                            runCatching { edgeGate.onTransientFailure() }
                         }
+                        throw err
                     }
 
                     val durMs = AudioPcmDsp.readWavDurationMs(wavFile)
@@ -1383,16 +1114,41 @@ object TtsOrchestrator {
                     idx to readySeg
                 }
 
-                if (initialEngine == TtsEngineType.EDGE_TTS) {
+                return if (initialEngine == TtsEngineType.EDGE_TTS) {
                     edgeGate.withPermit { runBlock() }
                 } else {
                     geminiSem.withPermit { runBlock() }
                 }
+        }
+        val updated = allSegments.toMutableList()
+        val firstPass = activeIndices.map { idx ->
+            async {
+                try { idx to Result.success(runOne(idx)) }
+                catch (ce: CancellationException) { throw ce }
+                catch (t: Throwable) { idx to Result.failure(t) }
+            }
+        }.awaitAll()
+        val failedIdx = mutableListOf<Int>()
+        var firstError: Throwable? = null
+        for ((idx, res) in firstPass) {
+            res.onSuccess { (i, seg) -> updated[i] = seg }
+                .onFailure { failedIdx += idx; if (firstError == null) firstError = it }
+        }
+        if (failedIdx.isNotEmpty()) {
+            DiagnosticsLogger.warn("TTS", "${initialEngine.label}: ${failedIdx.size} segment(s) failed; retrying failed only at 1x")
+            var stillFailed: Throwable? = null
+            for (idx in failedIdx) {
+                try { val (i, seg) = runOne(idx); updated[i] = seg }
+                catch (ce: CancellationException) { throw ce }
+                catch (t: Throwable) { if (stillFailed == null) stillFailed = t }
+            }
+            if (stillFailed != null) {
+                throw IllegalStateException(
+                    "${initialEngine.label} TTS မအောင်မြင်ပါ: ${stillFailed.message} — engine/voice မပြောင်းပါ။ " +
+                        "ပြီးပြီးသားတွေ သိမ်းထားပါတယ်၊ ပြန်နှိပ်ရင် ကျန်တာပဲ ဆက်လုပ်ပါမည်။", stillFailed
+                )
             }
         }
-
-        val updated = allSegments.toMutableList()
-        jobs.awaitAll().forEach { (idx, seg) -> updated[idx] = seg }
         onProgress("TTS Ready ($total/$total)", 100)
         updated
     }
@@ -1406,7 +1162,7 @@ object TtsOrchestrator {
         voiceProfiles: List<VoiceProfileEntity>,
         onSegmentReady: suspend (SegmentEntity) -> Unit,
         onProgress: (String, Int) -> Unit
-    ): List<SegmentEntity> = coroutineScope {
+    ): List<SegmentEntity> = supervisorScope {
         val total = activeIndices.size
         val completedCount = AtomicInteger(0)
         val sem = Semaphore(4)
@@ -1417,9 +1173,8 @@ object TtsOrchestrator {
         }
         onProgress("VoxCPM2 Fast GPU (4x parallel · 0/$total)...", 1)
 
-        val jobs = activeIndices.map { idx ->
-            async {
-                sem.withPermit {
+        suspend fun runOne(idx: Int): Pair<Int, SegmentEntity> {
+                return sem.withPermit {
                     TaskPauseController.awaitIfPaused()
                     val seg = allSegments[idx]
                     val voice = seg.assignedVoiceId.ifBlank { config.ttsVoiceId }
@@ -1470,11 +1225,34 @@ object TtsOrchestrator {
                     onProgress("VoxCPM2 Fast GPU ($done/$total)...", (done * 100) / total.coerceAtLeast(1))
                     idx to finalSeg
                 }
+        }
+        val updated = allSegments.toMutableList()
+        val firstPass = activeIndices.map { idx ->
+            async {
+                try { idx to Result.success(runOne(idx)) }
+                catch (ce: CancellationException) { throw ce }
+                catch (t: Throwable) { idx to Result.failure(t) }
+            }
+        }.awaitAll()
+        val failedIdx = mutableListOf<Int>()
+        for ((idx, res) in firstPass) {
+            res.onSuccess { (i, seg) -> updated[i] = seg }.onFailure { failedIdx += idx }
+        }
+        if (failedIdx.isNotEmpty()) {
+            DiagnosticsLogger.warn("TTS", "VoxCPM2: ${failedIdx.size} segment(s) failed; retrying failed only at 1x")
+            var stillFailed: Throwable? = null
+            for (idx in failedIdx) {
+                try { val (i, seg) = runOne(idx); updated[i] = seg }
+                catch (ce: CancellationException) { throw ce }
+                catch (t: Throwable) { if (stillFailed == null) stillFailed = t }
+            }
+            if (stillFailed != null) {
+                throw IllegalStateException(
+                    "VoxCPM2 TTS မအောင်မြင်ပါ: ${stillFailed.message} — engine မပြောင်းပါ။ " +
+                        "ပြီးပြီးသားတွေ သိမ်းထားပါတယ်၊ ပြန်နှိပ်ရင် ကျန်တာပဲ ဆက်လုပ်ပါမည်။", stillFailed
+                )
             }
         }
-
-        val updated = allSegments.toMutableList()
-        jobs.awaitAll().forEach { (idx, seg) -> updated[idx] = seg }
         onProgress("TTS Ready ($total/$total)", 100)
         updated
     }

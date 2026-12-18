@@ -491,8 +491,8 @@ fun SettingsScreen(
                         Text(
                             JiroStrings.pick(
                                 lang,
-                                "TTS Engine Auto-Fallback (အသံမရရင် တခြား Engine ပြောင်းသုံး)",
-                                "TTS Engine Auto-Fallback"
+                                "TTS Voice Lock (အသံမရော — Engine မပြောင်းပါ)",
+                                "TTS Voice Lock (no engine fallback)"
                             ),
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold
@@ -500,19 +500,17 @@ fun SettingsScreen(
                         Text(
                             JiroStrings.pick(
                                 lang,
-                                "ပိတ်ထားရင် ရွေးထားတဲ့ TTS Engine တစ်မျိုးတည်း (သီးသန့်) ပဲ သုံးပါမည် (အသံမရောပါ)",
-                                "When OFF, each TTS engine stays strictly standalone with no cross-engine voice mixing"
+                                "ရွေးထားတဲ့ Engine + Voice တစ်မျိုးတည်းပဲ သုံးပါမည်။ Error တက်ရင် same engine/voice retry လုပ်ပြီး မရရင် ရပ်ပြီး resume လုပ်ရပါမည် (အသံမရောပါ)",
+                                "Selected engine + voice only. On error it retries the same engine/voice, then stops for resume — voices never mix."
                             ),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     Switch(
-                        checked = draft.allowTtsEngineFallback,
-                        onCheckedChange = { v ->
-                            draft = draft.copy(allowTtsEngineFallback = v)
-                            onSaveSettings(draft)
-                        }
+                        checked = false,
+                        onCheckedChange = null,
+                        enabled = false
                     )
                 }
                 Row(

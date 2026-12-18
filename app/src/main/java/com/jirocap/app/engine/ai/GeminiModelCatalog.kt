@@ -91,11 +91,6 @@ object GeminiModelCatalog {
         "gemma-4-26b-a4b-it"
     )
 
-    val defaultTtsFallbackChain: List<String> = listOf(
-        "gemini-3.8-flash-tts",
-        "gemini-3.8-flash-lite-tts",
-        "gemini-2.5-flash-preview-tts"
-    )
 
     private val discoveredTextPool = CopyOnWriteArrayList<String>()
 

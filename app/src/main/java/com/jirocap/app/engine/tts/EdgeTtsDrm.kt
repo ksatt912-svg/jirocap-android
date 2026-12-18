@@ -97,14 +97,6 @@ object EdgeTtsDrm {
         return true
     }
 
-    fun fallbackBurmeseVoice(voiceId: String): String {
-        val femaleHints = listOf("Female", "Nilar", "Ava", "Emma", "Vivienne", "Thalita", "Premwadee")
-        return if (femaleHints.any { voiceId.contains(it, ignoreCase = true) }) {
-            "my-MM-NilarNeural"
-        } else {
-            "my-MM-ThihaNeural"
-        }
-    }
 
     private val sha256Initial = longArrayOf(
         0x6A09E667L, 0xBB67AE85L, 0x3C6EF372L, 0xA54FF53AL,

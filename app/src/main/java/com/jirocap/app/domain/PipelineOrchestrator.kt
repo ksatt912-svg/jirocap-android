@@ -697,6 +697,30 @@ class PipelineOrchestrator(
                 segments
             }
 
+            // Preflight: fail fast with a clear message instead of dying mid-Part.
+            val pendingSegs = preparedSegments.filter {
+                !it.isSkipped && it.burmeseText.isNotBlank() && it.status != SegmentStatus.TTS_READY.name
+            }
+            if (pendingSegs.isNotEmpty()) {
+                if (!renderCfg.ttsEngineId.contains("nara", ignoreCase = true)) {
+                    val cm = context.getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
+                        as? android.net.ConnectivityManager
+                    val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+                    val hasInternet = caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+                    if (!hasInternet) {
+                        error("အင်တာနက် မရှိပါ — TTS အတွက် network လိုပါတယ်။ ပြီးပြီးသား segment တွေ သိမ်းထားပါတယ်၊ network ရမှ ပြန်နှိပ်ပါ။")
+                    }
+                }
+                val usable = dir.usableSpace
+                val estNeeded = (project.sourceDurationMs / 1000L) * 50_000L + 200_000_000L
+                if (usable in 1 until estNeeded) {
+                    error(
+                        "Storage မလောက်ပါ: free ${usable / 1_000_000}MB, လိုအပ်ခန့် ${estNeeded / 1_000_000}MB။ " +
+                            "နေရာရှင်းပြီး ပြန်နှိပ်ပါ (ပြီးပြီးသားတွေ သိမ်းထားပါတယ်)။"
+                    )
+                }
+            }
+
             PipelineCheckpointStore.update(dir) { it.copy(stage = ProjectPipelineCheckpoint.STAGE_TTS) }
 
             val updated = TtsOrchestrator.synthesizeProjectSegments(

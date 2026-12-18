@@ -97,7 +97,7 @@ class SettingsStore(private val context: Context) {
             voxCpmEndpointUrl = p[Keys.VOXCPM_URL].orEmpty(),
             voxCpmTimesteps = p[Keys.VOXCPM_STEPS] ?: 14,
             defaultTtsEngine = p[Keys.DEFAULT_TTS] ?: TtsEngineType.EDGE_TTS.id,
-            allowTtsEngineFallback = p[Keys.ALLOW_TTS_FALLBACK] ?: false,
+            allowTtsEngineFallback = false, // Voice lock (Tharvix): engine fallback removed; stored value ignored.
             darkTheme = p[Keys.DARK_THEME] ?: true,
             uiLanguage = p[Keys.UI_LANG] ?: "MY",
             defaultExportResolution = p[Keys.EXPORT_RES] ?: ExportResolution.HD_720P.id,
@@ -123,7 +123,7 @@ class SettingsStore(private val context: Context) {
             p[Keys.VOXCPM_URL] = next.voxCpmEndpointUrl
             p[Keys.VOXCPM_STEPS] = next.voxCpmTimesteps
             p[Keys.DEFAULT_TTS] = next.defaultTtsEngine
-            p[Keys.ALLOW_TTS_FALLBACK] = next.allowTtsEngineFallback
+            p[Keys.ALLOW_TTS_FALLBACK] = false // Voice lock: never persist fallback-on.
             p[Keys.DARK_THEME] = next.darkTheme
             p[Keys.UI_LANG] = next.uiLanguage
             p[Keys.EXPORT_RES] = next.defaultExportResolution

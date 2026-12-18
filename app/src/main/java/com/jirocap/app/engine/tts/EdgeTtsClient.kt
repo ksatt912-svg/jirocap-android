@@ -111,9 +111,8 @@ object EdgeTtsClient {
         }
         val chunks = splitTextByUtf8Bytes(cleaned, maxBytes = 2400)
 
-        var activeVoice = voiceName
+        val activeVoice = voiceName
         var clockSkewRetried = false
-        var multilingualFallbackTried = false
         var attempt = 0
 
         while (true) {
@@ -142,16 +141,7 @@ object EdgeTtsClient {
                 }
                 throw HttpStatusException(403, "", skew.message ?: "EdgeTTS HTTP 403", skew)
             } catch (empty: EmptyAudioException) {
-                if (!multilingualFallbackTried && !activeVoice.startsWith("my-MM-", ignoreCase = true)) {
-                    multilingualFallbackTried = true
-                    val fb = EdgeTtsDrm.fallbackBurmeseVoice(activeVoice)
-                    DiagnosticsLogger.warn(
-                        "EdgeTTS",
-                        "Multilingual voice $activeVoice returned empty audio -> falling back to $fb"
-                    )
-                    activeVoice = fb
-                    continue
-                }
+                // Voice lock: retry the SAME voice only; never switch voice mid-job.
                 if (attempt + 1 >= MAX_RETRY_ATTEMPTS) throw empty
                 val backoffMs = NetworkRetryPolicy.computeBackoffDelayMs(
                     attemptIndex = attempt,

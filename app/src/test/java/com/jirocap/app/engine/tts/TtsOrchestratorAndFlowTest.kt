@@ -94,37 +94,15 @@ class TtsOrchestratorAndFlowTest {
     }
 
     @Test
-    fun edgeTts403AndSocketResetTriggerGenderMatchedFallbackCascade() {
-        assertTrue(TtsOrchestrator.isEdgeBlocked403(IllegalStateException("WebSocket HTTP 403 Forbidden")))
-        assertTrue(TtsOrchestrator.isEdgeBlocked403(RuntimeException("EdgeTTS returned 403")))
-        assertTrue(TtsOrchestrator.shouldFallbackFromEdge(SocketException("Connection reset")))
-        assertTrue(TtsOrchestrator.shouldFallbackFromEdge(SocketTimeoutException("Read timed out")))
-        assertTrue(TtsOrchestrator.shouldFallbackFromEdge(EOFException("Unexpected end of stream")))
-        assertTrue(TtsOrchestrator.shouldFallbackFromEdge(IllegalStateException("EdgeTTS WebSocket closed (1006): abnormal")))
-
-        assertEquals("Puck", TtsOrchestrator.fallbackGeminiVoiceFor("my-MM-ThihaNeural", "male"))
-        assertEquals("Puck", TtsOrchestrator.fallbackGeminiVoiceFor("it-IT-GiuseppeMultilingualNeural"))
-        assertEquals("Puck", TtsOrchestrator.fallbackGeminiVoiceFor("ko-KR-HyunsuMultilingualNeural"))
-        assertEquals("Kore", TtsOrchestrator.fallbackGeminiVoiceFor("fr-FR-VivienneMultilingualNeural"))
-        assertEquals("Kore", TtsOrchestrator.fallbackGeminiVoiceFor("my-MM-NilarNeural", "female"))
-
-        val gemPlan = TtsOrchestrator.resolveEdgeFallbackPlan(
-            hasGeminiKeys = true,
-            installedNaraKeys = setOf("shoon"),
-            voiceId = "my-MM-ThihaNeural",
-            genderHint = "male"
-        )
-        assertEquals(EdgeFallbackEngine.GEMINI_TTS, gemPlan.engine)
-        assertEquals("Puck", gemPlan.voiceId)
-
-        val naraPlan = TtsOrchestrator.resolveEdgeFallbackPlan(
-            hasGeminiKeys = false,
-            installedNaraKeys = setOf("shoon", "ko-banyar"),
-            voiceId = "my-MM-ThihaNeural",
-            genderHint = "male"
-        )
-        assertEquals(EdgeFallbackEngine.NARA_OFFLINE, naraPlan.engine)
-        assertEquals("ko-banyar", naraPlan.voiceId)
+    fun voiceLockGeminiVoiceMappingIsInitialSelectionOnly() {
+        // Initial voice mapping when a project voice belongs to another engine.
+        // There is no mid-job engine/voice fallback (voice lock).
+        assertEquals("Puck", TtsOrchestrator.geminiVoiceFor("my-MM-ThihaNeural", "male"))
+        assertEquals("Puck", TtsOrchestrator.geminiVoiceFor("it-IT-GiuseppeMultilingualNeural"))
+        assertEquals("Puck", TtsOrchestrator.geminiVoiceFor("ko-KR-HyunsuMultilingualNeural"))
+        assertEquals("Kore", TtsOrchestrator.geminiVoiceFor("fr-FR-VivienneMultilingualNeural"))
+        assertEquals("Kore", TtsOrchestrator.geminiVoiceFor("my-MM-NilarNeural", "female"))
+        assertEquals(3, TtsOrchestrator.recommendedWorkerCount(TtsEngineType.EDGE_TTS, "", 0))
     }
 
     @Test
@@ -184,7 +162,7 @@ class TtsOrchestratorAndFlowTest {
     }
 
     @Test
-    fun edgeTtsClientRetriesSocketResetEvictsPoolsAndHandlesMultilingualFallback() = runBlocking {
+    fun edgeTtsClientRetriesSocketResetEvictsPoolsAndKeepsSameVoiceOnEmptyAudio() = runBlocking {
         val attempts = AtomicInteger(0)
         val evictions = AtomicInteger(0)
         val delays = mutableListOf<Long>()
@@ -210,7 +188,7 @@ class TtsOrchestratorAndFlowTest {
         assertEquals(2, delays.size)
         assertEquals(4, res.audioBytes.size)
 
-        // Multilingual empty audio falls back to Burmese voice without throwing
+        // Voice lock: empty audio retries the SAME multilingual voice, never switches.
         val voicesTried = mutableListOf<String>()
         val fbRes = EdgeTtsClient.synthesizeBytesInternal(
             text = "မင်္ဂလာပါ",
@@ -220,14 +198,14 @@ class TtsOrchestratorAndFlowTest {
             enableWordBoundary = false,
             attemptOnceFn = { _, v, _, _, _ ->
                 voicesTried += v
-                if (v.startsWith("en-US")) throw EdgeTtsClient.EmptyAudioException("empty")
+                if (voicesTried.size == 1) throw EdgeTtsClient.EmptyAudioException("empty")
                 EdgeSynthesisResult(byteArrayOf(9, 8, 7), emptyList())
             },
             delayFn = {},
             pauseAwaitFn = {},
             evictPoolsFn = {}
         )
-        assertEquals(listOf("en-US-AndrewMultilingualNeural", "my-MM-ThihaNeural"), voicesTried)
+        assertEquals(listOf("en-US-AndrewMultilingualNeural", "en-US-AndrewMultilingualNeural"), voicesTried)
         assertEquals(3, fbRes.audioBytes.size)
 
         // Unrecoverable 403 after clock skew already tried should not loop endlessly
@@ -293,99 +271,66 @@ class TtsOrchestratorAndFlowTest {
     }
 
     @Test
-    fun parallelClassicHandlesConnectionResetFallbackCacheKeysAndPartialResume() = runBlocking {
-        val ttsDir = tempFolder.newFolder("tts_parallel")
-        val samplePcm = ShortArray(24_000) { 200 } // 1000ms valid WAV
-
+    fun parallelClassicVoiceLockRetriesFailedOnlyAndNeverMixesEngines() = runBlocking {
+        val ttsDir = tempFolder.newFolder("tts_voicelock")
+        val samplePcm = ShortArray(2_400) { 1200 }
         fun makeSeg(idx: Int, text: String, audioPath: String? = null, status: SegmentStatus = SegmentStatus.TRANSLATED) =
             SegmentEntity(
-                id = "seg_$idx",
-                projectId = "p1",
-                orderIndex = idx,
-                startMs = idx * 1000L,
-                endMs = (idx + 1) * 1000L,
-                burmeseText = text,
-                ttsAudioPath = audioPath,
-                ttsDurationMs = if (audioPath != null) 1000L else 0L,
-                status = status.name
+                id = "seg_$idx", projectId = "p1", orderIndex = idx,
+                startMs = idx * 1000L, endMs = (idx + 1) * 1000L,
+                burmeseText = text, ttsAudioPath = audioPath,
+                ttsDurationMs = if (audioPath != null) 1000L else 0L, status = status.name
             )
-
         val config = RenderConfigEntity(
-            projectId = "p1",
-            ttsEngineId = TtsEngineType.EDGE_TTS.id,
-            ttsVoiceId = "my-MM-NilarNeural",
-            synthesisFlowModeId = SynthesisFlowMode.CLASSIC.id
+            projectId = "p1", ttsEngineId = TtsEngineType.EDGE_TTS.id,
+            ttsVoiceId = "my-MM-NilarNeural", synthesisFlowModeId = SynthesisFlowMode.CLASSIC.id
         )
+        // Even with the legacy fallback flag on, voice lock must hold.
         val settings = AppSettings(geminiKeysRaw = "gem-k1", allowTtsEngineFallback = true)
-
-        // Pre-populate seg 0 (Edge cache) and seg 1 (Gemini fallback cache from earlier interrupted run)
         val edge0Key = TtsOrchestrator.buildSegmentCacheKey(
             TtsEngineType.EDGE_TTS, "my-MM-NilarNeural", 0, 0, SynthesisFlowMode.CLASSIC, "Line zero"
         )
         val edge0Wav = File(ttsDir, "seg_0_$edge0Key.wav")
         AudioPcmDsp.writeWavMono(samplePcm, 24_000, edge0Wav)
-
+        // Gemini audio from an old mixed run must NOT be reused for an Edge job.
         val gem1Key = TtsOrchestrator.buildSegmentCacheKey(
             TtsEngineType.GEMINI_TTS, "Kore", 0, 0, SynthesisFlowMode.CLASSIC, "Line one"
         )
         val gem1Wav = File(ttsDir, "seg_1_$gem1Key.wav")
         AudioPcmDsp.writeWavMono(samplePcm, 24_000, gem1Wav)
-
         val segments = listOf(
             makeSeg(0, "Line zero", edge0Wav.absolutePath, SegmentStatus.TTS_READY),
             makeSeg(1, "Line one", gem1Wav.absolutePath, SegmentStatus.TTS_READY),
             makeSeg(2, "Line two"),
             makeSeg(3, "Line three")
         )
-
         val edgeCalls = java.util.Collections.synchronizedList(mutableListOf<Int>())
-        val geminiCalls = java.util.Collections.synchronizedList(mutableListOf<Pair<Int, String>>())
-        val naraCalls = java.util.Collections.synchronizedList(mutableListOf<Pair<Int, String>>())
+        val geminiCalls = AtomicInteger(0)
+        val naraCalls = AtomicInteger(0)
         val persisted = java.util.Collections.synchronizedList(mutableListOf<SegmentEntity>())
-
+        val seg3Attempts = AtomicInteger(0)
         val result = TtsOrchestrator.synthesizeParallelClassicInternal(
-            ttsDir = ttsDir,
-            initialEngine = TtsEngineType.EDGE_TTS,
-            allSegments = segments,
-            activeIndices = segments.indices.toList(),
-            config = config,
-            settings = settings,
-            workers = 3,
+            ttsDir = ttsDir, initialEngine = TtsEngineType.EDGE_TTS,
+            allSegments = segments, activeIndices = segments.indices.toList(),
+            config = config, settings = settings, workers = 3,
             installedNaraVoicesProvider = { setOf("shoon") },
-            edgeSynthFn = { seg, _, _, _ ->
+            edgeSynthFn = { seg, _, _, wav ->
                 edgeCalls += seg.orderIndex
-                throw SocketException("Connection reset")
-            },
-            geminiSynthFn = { seg, _, wav ->
-                geminiCalls += seg.orderIndex to wav.name
-                if (seg.orderIndex == 3) {
-                    throw IllegalStateException("Gemini quota exhausted")
+                if (seg.orderIndex == 3 && seg3Attempts.incrementAndGet() == 1) {
+                    throw SocketException("Connection reset")
                 }
                 AudioPcmDsp.writeWavMono(samplePcm, 24_000, wav)
             },
-            naraSynthFn = { seg, _, wav ->
-                naraCalls += seg.orderIndex to wav.name
-                AudioPcmDsp.writeWavMono(samplePcm, 24_000, wav)
-            },
+            geminiSynthFn = { _, _, wav -> geminiCalls.incrementAndGet(); AudioPcmDsp.writeWavMono(samplePcm, 24_000, wav) },
+            naraSynthFn = { _, _, wav -> naraCalls.incrementAndGet(); AudioPcmDsp.writeWavMono(samplePcm, 24_000, wav) },
             onSegmentReady = { persisted += it },
             onProgress = { _, _ -> }
         )
-
-        // Seg 0 and Seg 1 were BOTH resumed from cache without re-synthesis!
-        assertFalse(0 in edgeCalls)
-        assertFalse(1 in edgeCalls)
-        assertFalse(geminiCalls.any { it.first == 0 || it.first == 1 })
-
-        // Seg 2 fell back Edge -> Gemini and wrote under Gemini's cache key (NOT Edge's key!)
-        val gem2Call = geminiCalls.firstOrNull { it.first == 2 }
-        assertTrue(gem2Call != null)
-        val expectedEdge2Key = TtsOrchestrator.buildSegmentCacheKey(
-            TtsEngineType.EDGE_TTS, "my-MM-NilarNeural", 0, 0, SynthesisFlowMode.CLASSIC, "Line two"
-        )
-        assertFalse(gem2Call!!.second.contains(expectedEdge2Key))
-
-        // Seg 3 cascaded Edge -> Gemini (failed) -> Nara Offline
-        assertTrue(naraCalls.any { it.first == 3 })
+        assertFalse(0 in edgeCalls) // Edge cache reused
+        assertTrue(1 in edgeCalls) // Gemini cache NOT reused; re-synthesized with Edge
+        assertEquals(2, edgeCalls.count { it == 3 }) // failed-only retry pass
+        assertEquals(0, geminiCalls.get())
+        assertEquals(0, naraCalls.get())
         assertTrue(result.all { it.status == SegmentStatus.TTS_READY.name && it.ttsDurationMs > 0L })
         assertEquals(4, persisted.size)
     }
@@ -409,7 +354,7 @@ class TtsOrchestratorAndFlowTest {
             ttsVoiceId = "my-MM-NilarNeural",
             synthesisFlowModeId = SynthesisFlowMode.CLASSIC.id
         )
-        val settings = AppSettings(geminiKeysRaw = "gem-k1", allowTtsEngineFallback = false)
+        val settings = AppSettings(geminiKeysRaw = "gem-k1", allowTtsEngineFallback = true)
 
         val geminiCalls = AtomicInteger(0)
         val naraCalls = AtomicInteger(0)
